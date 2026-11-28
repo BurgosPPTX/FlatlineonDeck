@@ -3,7 +3,7 @@
 Plugin de [Decky Loader](https://decky.xyz) para Steam Deck que hace que cada frame se quede en pantalla **al menos** el tiempo de la meta y nunca menos. Con la pantalla a 90 Hz y meta de 30 FPS, cada frame dura 33,33 ms o más. Nunca 11 o 22 ms.
 
 > [!WARNING]
-> **Proyecto vibecodeado.** Casi todo el código lo escribió una IA (Claude, de Anthropic) a partir de las pruebas y las indicaciones de su autor en una Steam Deck OLED. El código no ha pasado ninguna auditoría y solo se ha probado en una Deck OLED con SteamOS 3.9, sobre todo con Yakuza: Like a Dragon. Incluye una capa Vulkan que se carga dentro del proceso del juego. Los juegos con anticheat pueden no llevarse bien con ella, igual que con MangoHud. Úsalo bajo tu responsabilidad.
+> **Proyecto vibecodeado.** Casi todo el código lo escribió una IA (Claude, de Anthropic) a partir de las pruebas y las indicaciones de su autor en una Steam Deck OLED. El código no ha pasado ninguna auditoría y solo se ha probado en una Deck OLED con SteamOS 3.9, sobre todo con Uncharted 4 (Uncharted: Colección Legado de los Ladrones, DirectX 12). Incluye una capa Vulkan que se carga dentro del proceso del juego. Los juegos con anticheat pueden no llevarse bien con ella, igual que con MangoHud. Úsalo bajo tu responsabilidad.
 
 ---
 
@@ -18,7 +18,11 @@ FlatlineonDeck pide lo contrario. Si un frame llega tarde, se queda más tiempo 
 | OLED 90 Hz | 90 FPS | 1 | 11,11 ms |
 | OLED 90 Hz | 45 FPS | 2 | 22,22 ms |
 | OLED 90 Hz | 30 FPS | 3 | 33,33 ms |
-| LCD 60 Hz | 60 / 30 / 20 FPS | 1 / 2 / 3 | 16,67 / 33,33 / 50 ms |
+| LCD 60 Hz *(sin probar)* | 60 / 30 / 20 FPS | 1 / 2 / 3 | 16,67 / 33,33 / 50 ms |
+
+**La meta es siempre un divisor exacto de la frecuencia de la pantalla.** A 90 Hz, eso da 90, 45 y 30 FPS: cada frame ocupa 1, 2 o 3 refrescos enteros, y por eso puede durar exactamente lo mismo siempre. Una meta que no divide a los Hz (por ejemplo 40 FPS a 90 Hz, que serían 2,25 refrescos) obligaría a alternar frames de 2 y 3 refrescos, que es justo el tirón que se quiere evitar. Por eso el plugin solo ofrece divisores.
+
+Probado con **30, 45 y 90 FPS a 90 Hz**. Pendiente probar otras frecuencias: la LCD a 60 Hz (60 / 30 / 20 FPS) o la OLED a otros Hz.
 
 ## Cómo funciona
 
@@ -47,9 +51,9 @@ Antes de la capa se probaron varias vías que no funcionaron. Quedan documentada
 1. **Átomo X `GAMESCOPE_FPS_LIMIT` (v0.1-v0.5).** El plugin escribía el límite con `xprop`, como hacían algunos plugins antiguos. En SteamOS 3.9, gamescope recibe el valor pero no limita con él. Un diagnóstico propio lo confirmó: valor escrito y leído correctamente en el canal de Steam, y el juego sin limitar.
 2. **El canal de Steam: `gamescope_control` (v0.6).** Leyendo el código de gamescope apareció el protocolo Wayland privado `gamescope_control` y su orden `set_app_target_refresh_cycle(fps, flags)`, que es lo que usa el limitador de Steam. Se implementó un cliente Wayland mínimo en Python puro, y funcionaba. Pero el ritmo era el del limitador de Steam, con el mismo problema de recuperar retrasos. Además coincidió con cuelgues de Steam al cerrar juegos, así que se retiró.
 3. **Comandos de lanzamiento: MangoHud y `DXVK_FRAME_RATE` (v0.3-v0.5).** Sí limitan, pero por calendario. Con la CPU cargada, MangoHud llegaba a 31 FPS con la meta en 30.
-4. **VSync de DXVK, `dxgi.syncInterval=3` (v1.0).** Funcionó en Resident Evil 2 y no en Yakuza 7. El código de DXVK lo explica: con un intervalo mayor que 1, DXVK no retiene frames por refrescos, sino que activa un limitador a Hz ÷ N, y **solo si el juego va en ventana o ventana sin bordes**. Se mantiene en el plugin como método alternativo.
+4. **VSync de DXVK, `dxgi.syncInterval=3` (v1.0).** Funcionó en Resident Evil 2 y no en Uncharted 4. El código de DXVK lo explica: con un intervalo mayor que 1, DXVK no retiene frames por refrescos, sino que activa un limitador a Hz ÷ N, y **solo si el juego va en ventana o ventana sin bordes**. Se mantiene en el plugin como método alternativo.
 5. **Capa v1: repetir cada imagen N veces en modo FIFO (v1.1).** La idea era que cada imagen ocupara un refresco. La capa cargó bien dentro de Proton, pero el juego iba a 100 FPS. El motivo está en el código de gamescope: su capa Vulkan **convierte toda swapchain a MAILBOX** y hace el FIFO dentro del compositor sin bloquear al juego, así que las copias no frenaban nada.
-6. **Capa v2: `VK_GOOGLE_display_timing` (v1.2).** La misma capa de gamescope ofrece esta extensión para pedir *no muestres antes de* y para saber cuándo se mostró cada frame. Con eso funcionó en Yakuza 7.
+6. **Capa v2: `VK_GOOGLE_display_timing` (v1.2).** La misma capa de gamescope ofrece esta extensión para pedir *no muestres antes de* y para saber cuándo se mostró cada frame. Con eso funcionó en Uncharted 4.
 7. **Corrección v1.3.** Aún aparecían a veces lecturas por debajo de la meta. El motivo: la capa contaba desde el refresco *pedido* y no desde el *real*. Cuando la GPU terminaba un frame tarde, el siguiente salía solo 2 refrescos después. Ahora cada frame cuenta desde cuándo se mostró de verdad el anterior.
 
 Cada paso se validó con pruebas simuladas en el PC y con pruebas en la Deck (overlay de Steam nivel 4, logs de Proton y vídeos).
@@ -158,7 +162,8 @@ zig c++ -std=c++17 -I layer/third_party/extract/Vulkan-Headers-main/include laye
 
 ## Estado
 
-- Probado en una **Steam Deck OLED con SteamOS 3.9**, sobre todo con Yakuza: Like a Dragon (DirectX 11) con mods.
+- Probado en una **Steam Deck OLED con SteamOS 3.9**, sobre todo con Uncharted 4 (Uncharted: Colección Legado de los Ladrones, DirectX 12).
+- Metas probadas: **30, 45 y 90 FPS con la pantalla a 90 Hz**. Pendiente probar otras frecuencias de pantalla.
 - La **v1.3.1** (cuenta desde el refresco real) pasa las pruebas simuladas, pero aún falta confirmarla en la Deck.
 - No probado en la Deck LCD ni con juegos Vulkan nativos.
 
