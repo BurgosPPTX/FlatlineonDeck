@@ -1,12 +1,17 @@
 # FlatlineonDeck
 
-Plugin de Decky Loader para Steam Deck. Hace que cada frame se quede en pantalla **al menos** el tiempo de la meta y nunca menos: con la pantalla a 90 Hz y meta de 30 FPS, cada frame dura 33,33 ms o más, nunca 11 o 22 ms.
+Plugin de [Decky Loader](https://decky.xyz) para Steam Deck que hace que cada frame se quede en pantalla **al menos** el tiempo de la meta y nunca menos. Con la pantalla a 90 Hz y meta de 30 FPS, cada frame dura 33,33 ms o más. Nunca 11 o 22 ms.
 
-## La idea
+> [!WARNING]
+> **Proyecto vibecodeado.** Casi todo el código lo escribió una IA (Claude, de Anthropic) a partir de las pruebas y las indicaciones de su autor en una Steam Deck OLED. El código no ha pasado ninguna auditoría y solo se ha probado en una Deck OLED con SteamOS 3.9, sobre todo con Yakuza: Like a Dragon. Incluye una capa Vulkan que se carga dentro del proceso del juego. Los juegos con anticheat pueden no llevarse bien con ella, igual que con MangoHud. Úsalo bajo tu responsabilidad.
 
-Los limitadores normales (MangoHud, DXVK `DXVK_FRAME_RATE`, el límite de Steam) siguen un calendario. Si un frame llega tarde, los siguientes se adelantan para recuperar el ritmo. Eso se ve como frames de 11 o 22 ms después de uno de 44 o 66 ms: un tirón.
+---
 
-FlatlineonDeck usa la **sincronización vertical de DXVK** en su lugar. Cada frame se presenta cada N refrescos de pantalla como mínimo, así que un frame que llega tarde se muestra más tiempo y los siguientes no se adelantan. El frametime puede subir por encima de la meta cuando el juego no llega, pero no baja de ella.
+## Qué problema resuelve
+
+En SteamOS, todos los limitadores habituales (el de Steam, MangoHud y `DXVK_FRAME_RATE`) siguen un **calendario**. Si un frame llega tarde, los siguientes se adelantan para recuperar el ritmo. En el overlay de Steam (nivel 4) se ve en la línea **App**: un frame de 44 o 66 ms seguido de otros de 11 o 22 ms. En pantalla, eso es un tirón.
+
+FlatlineonDeck pide lo contrario. Si un frame llega tarde, se queda más tiempo en pantalla, pero **los siguientes no se adelantan**. El frametime puede subir por encima de la meta cuando el hardware no llega, pero nunca baja de ella.
 
 | Pantalla | Meta | Refrescos por frame | Frametime mínimo |
 |---|---|---|---|
@@ -15,96 +20,148 @@ FlatlineonDeck usa la **sincronización vertical de DXVK** en su lugar. Cada fra
 | OLED 90 Hz | 30 FPS | 3 | 33,33 ms |
 | LCD 60 Hz | 60 / 30 / 20 FPS | 1 / 2 / 3 | 16,67 / 33,33 / 50 ms |
 
-## Cómo se usa
+## Cómo funciona
 
-1. En el menú de acceso rápido → **Rendimiento**, pon la pantalla a **90 Hz** (60 Hz en la LCD) y **desactiva el límite de FPS de Steam**. El panel avisa si la pantalla no está a la frecuencia correcta.
-2. En FlatlineonDeck elige la **Meta** y, si usas mods, marca sus DLLs.
-3. Pulsa **Copiar comando** y pégalo en Steam → juego → Propiedades → General → Opciones de lanzamiento, sustituyendo lo que haya. Reinicia el juego.
+FlatlineonDeck tiene dos partes:
 
-Ejemplo (30 FPS a 90 Hz con un mod que usa `dinput8`):
+1. **El plugin de Decky** (`main.py`, `src/`). Genera el **comando de lanzamiento** del juego con la meta y los DLLs de tus mods, instala la capa y, si quieres, configura la gráfica de rendimiento de Steam. **No toca nada al abrir ni al cerrar juegos.**
+2. **Una capa Vulkan propia** (`layer/flatline_layer.cpp`). Es la que marca el ritmo. Solo se activa en los juegos que llevan `FLATLINE_LAYER=1` en el comando.
+
+### La capa Vulkan
+
+Sirve para todo lo que presenta con Vulkan: DirectX 9-12 en Proton (DXVK y VKD3D-Proton) y juegos Vulkan nativos.
+
+1. **Se alinea con la pantalla.** La capa Vulkan de gamescope ofrece a los juegos la extensión `VK_GOOGLE_display_timing`. FlatlineonDeck la activa y lee a qué hora se mostró de verdad cada frame. Con eso conoce la rejilla de refrescos de la pantalla.
+2. **Pone un mínimo, no un calendario.** A cada frame le pide al compositor que no lo muestre antes del refresco *último mostrado + N* (`desiredPresentTime`). Antes de soltarlo comprueba cuándo se mostró de verdad el anterior: si la GPU lo terminó tarde y salió un refresco después, este también se retrasa. Si el anterior aún no ha salido, espera al menos hasta *próximo refresco + N*.
+3. **Frena al juego** en la CPU hasta poco antes de ese refresco, para que no fabrique frames de más.
+4. **Mide la pantalla.** Con `FLATLINE_DEBUG=1` escribe cada ~5 s el intervalo real entre frames mostrados: mínimo, máximo, cuántos bajaron de la meta y cuántos llegaron tarde. Es una lectura tipo RivaTuner, pero medida en la pantalla.
+
+Si `VK_GOOGLE_display_timing` no está disponible, la capa usa un temporizador. No se alinea con la pantalla, pero tampoco recupera el retraso.
+
+---
+
+## Cómo se llegó hasta aquí
+
+Antes de la capa se probaron varias vías que no funcionaron. Quedan documentadas aquí porque explican por qué el diseño es así.
+
+1. **Átomo X `GAMESCOPE_FPS_LIMIT` (v0.1-v0.5).** El plugin escribía el límite con `xprop`, como hacían algunos plugins antiguos. En SteamOS 3.9, gamescope recibe el valor pero no limita con él. Un diagnóstico propio lo confirmó: valor escrito y leído correctamente en el canal de Steam, y el juego sin limitar.
+2. **El canal de Steam: `gamescope_control` (v0.6).** Leyendo el código de gamescope apareció el protocolo Wayland privado `gamescope_control` y su orden `set_app_target_refresh_cycle(fps, flags)`, que es lo que usa el limitador de Steam. Se implementó un cliente Wayland mínimo en Python puro, y funcionaba. Pero el ritmo era el del limitador de Steam, con el mismo problema de recuperar retrasos. Además coincidió con cuelgues de Steam al cerrar juegos, así que se retiró.
+3. **Comandos de lanzamiento: MangoHud y `DXVK_FRAME_RATE` (v0.3-v0.5).** Sí limitan, pero por calendario. Con la CPU cargada, MangoHud llegaba a 31 FPS con la meta en 30.
+4. **VSync de DXVK, `dxgi.syncInterval=3` (v1.0).** Funcionó en Resident Evil 2 y no en Yakuza 7. El código de DXVK lo explica: con un intervalo mayor que 1, DXVK no retiene frames por refrescos, sino que activa un limitador a Hz ÷ N, y **solo si el juego va en ventana o ventana sin bordes**. Se mantiene en el plugin como método alternativo.
+5. **Capa v1: repetir cada imagen N veces en modo FIFO (v1.1).** La idea era que cada imagen ocupara un refresco. La capa cargó bien dentro de Proton, pero el juego iba a 100 FPS. El motivo está en el código de gamescope: su capa Vulkan **convierte toda swapchain a MAILBOX** y hace el FIFO dentro del compositor sin bloquear al juego, así que las copias no frenaban nada.
+6. **Capa v2: `VK_GOOGLE_display_timing` (v1.2).** La misma capa de gamescope ofrece esta extensión para pedir *no muestres antes de* y para saber cuándo se mostró cada frame. Con eso funcionó en Yakuza 7.
+7. **Corrección v1.3.** Aún aparecían a veces lecturas por debajo de la meta. El motivo: la capa contaba desde el refresco *pedido* y no desde el *real*. Cuando la GPU terminaba un frame tarde, el siguiente salía solo 2 refrescos después. Ahora cada frame cuenta desde cuándo se mostró de verdad el anterior.
+
+Cada paso se validó con pruebas simuladas en el PC y con pruebas en la Deck (overlay de Steam nivel 4, logs de Proton y vídeos).
+
+---
+
+## Instalación
+
+1. Descarga el zip de la última versión en [`release/`](release/).
+2. Pásalo a la Deck, por ejemplo a `~/Downloads`.
+3. En modo juego, abre Decky → ⚙ → **Developer mode** activado → **Developer** → **Install Plugin from ZIP File**, y elige el zip.
+
+## Uso
+
+1. Menú de acceso rápido → **Rendimiento**: pantalla a **90 Hz** (60 en la LCD) y **límite de FPS de Steam desactivado**. El panel avisa si los Hz no son los correctos.
+2. En FlatlineonDeck:
+   - **Ritmo → Meta:** por ejemplo, 30 FPS.
+   - **Ritmo → Método:** *Capa FlatlineonDeck*. Pulsa **Instalar capa**; solo hace falta una vez.
+   - **Mods:** marca los DLLs de tus mods (`dinput8`, `dxgi`, `d3dcompiler_47`…) o escríbelos en *Otros DLL*.
+   - **Modo diagnóstico:** solo para comprobar que todo va bien; luego quítalo.
+3. Pulsa **Copiar comando** y pégalo en Steam → juego → Propiedades → Opciones de lanzamiento, sustituyendo lo que haya. Si no puedes pegar en modo juego, el comando también queda en `~/Downloads/flatlineondeck-comando.txt`.
+
+Ejemplo, para 30 FPS a 90 Hz con mods que usan `dinput8` y `dxgi`:
 
 ```
-DXVK_CONFIG="dxgi.syncInterval=3;dxgi.maxFrameLatency=1;d3d9.presentInterval=3;d3d9.maxFrameLatency=1" WINEDLLOVERRIDES="dinput8=n,b" %command%
+FLATLINE_LAYER=1 FLATLINE_INTERVAL=3 FLATLINE_HZ=90 DXVK_CONFIG="dxgi.syncInterval=1;dxgi.maxFrameLatency=1;d3d9.presentInterval=1;d3d9.maxFrameLatency=1" WINEDLLOVERRIDES="dinput8=n,b;dxgi=n,b" %command%
 ```
 
-- `dxgi.syncInterval` / `d3d9.presentInterval`: refrescos por frame (DirectX 10/11 y DirectX 9).
-- `maxFrameLatency=1`: solo un frame en cola, para que no se acumulen frames que luego salen en ráfaga.
-- `WINEDLLOVERRIDES`: carga los DLLs de tus mods (`n,b` = primero el del mod, luego el de Wine).
+| Variable | Qué hace |
+|---|---|
+| `FLATLINE_LAYER=1` | Activa la capa en ese juego |
+| `FLATLINE_INTERVAL=N` | Refrescos por frame (1-4) |
+| `FLATLINE_HZ=90` | Frecuencia de la pantalla, por si gamescope tarda en informar del refresco |
+| `DXVK_CONFIG=...syncInterval=1...` | DXVK presenta cada frame una vez, para que su limitador no se sume al de la capa |
+| `maxFrameLatency=1` | Un solo frame en cola, para que no salgan en ráfaga |
+| `WINEDLLOVERRIDES=...=n,b` | Carga los DLLs de tus mods: primero el del mod, luego el de Wine |
+| `FLATLINE_DEBUG=1`, `PROTON_LOG=1` | Modo diagnóstico: mensajes `[flatline]` en `~/steam-<appid>.log` |
+| `FLATLINE_MODE=timer` | Fuerza el modo temporizador |
+| `DISABLE_FLATLINE_LAYER=1` | Desactiva la capa aunque esté instalada |
 
-Si no puedes pegar en modo juego, el comando también queda en `~/Downloads/flatlineondeck-comando.txt` (ábrelo desde el modo escritorio).
+### Comprobar que funciona
 
-**Método "VSync de DXVK"**: juegos DirectX 9, 10 y 11 en Proton. Ojo: con un intervalo mayor que 1, DXVK no retiene frames por refrescos; activa un limitador a Hz ÷ N, y **solo si el juego va en ventana o ventana sin bordes**. En pantalla completa exclusiva no actúa (por eso funcionó en Resident Evil 2 y no en Yakuza 7).
-
-## Capa Vulkan de FlatlineonDeck (experimental)
-
-Para cualquier juego que presente con Vulkan: DirectX 9-12 en Proton (DXVK y VKD3D-Proton) y juegos Vulkan nativos. Código en `layer/flatline_layer.cpp`.
-
-Cómo garantiza el mínimo (v2):
-
-1. La capa Vulkan de gamescope ofrece a los juegos `VK_GOOGLE_display_timing`. La capa de FlatlineonDeck lo activa y lee a qué hora se mostró de verdad cada frame, así conoce la rejilla de refrescos de la pantalla.
-2. A cada frame le pide al compositor que no lo muestre antes del refresco *último mostrado + N*. Antes de soltarlo comprueba cuándo se mostró de verdad el anterior (si la GPU lo terminó tarde y salió un refresco después, este también se retrasa); si el anterior aún no ha salido, espera al menos *próximo refresco + N*. El siguiente nunca se adelanta.
-3. Frena al juego en la CPU hasta poco antes de ese refresco, para que no fabrique frames de más.
-4. Con `FLATLINE_DEBUG=1` escribe cada ~5 s el intervalo real entre frames mostrados (mínimo, máximo y cuántos bajaron de la meta): una lectura tipo RivaTuner, pero medida en la pantalla.
-
-Si `VK_GOOGLE_display_timing` no está disponible, la capa usa un temporizador (sin rejilla de pantalla) que tampoco recupera el retraso.
-
-La v1 repetía cada imagen N veces en modo FIFO. No sirvió: la capa de gamescope convierte toda swapchain a MAILBOX y hace el FIFO dentro del compositor sin bloquear al juego, así que las copias no lo frenaban (el juego iba a 100 FPS).
-
-Uso: en *Ritmo → Método* elige **Capa FlatlineonDeck**, pulsa **Instalar capa** (una vez) y pega el comando:
-
-```
-FLATLINE_LAYER=1 FLATLINE_INTERVAL=3 FLATLINE_HZ=90 DXVK_CONFIG="dxgi.syncInterval=1;dxgi.maxFrameLatency=1;d3d9.presentInterval=1;d3d9.maxFrameLatency=1" WINEDLLOVERRIDES="dinput8=n,b" %command%
-```
-
-- `FLATLINE_LAYER=1` activa la capa solo en ese juego; `FLATLINE_INTERVAL` son los refrescos por frame (1-4).
-- `dxgi.syncInterval=1`: DXVK presenta cada frame una vez, para que su limitador no se sume al de la capa.
-- `FLATLINE_HZ`: frecuencia de la pantalla (la pone el plugin), por si gamescope tarda en informar del refresco.
-- `FLATLINE_DEBUG=1` escribe mensajes `[flatline]` en el log de Proton; `FLATLINE_MODE=timer` fuerza el modo temporizador; `DISABLE_FLATLINE_LAYER=1` la desactiva.
-
-La capa se instala en `~/.local/share/flatlineondeck/` y su manifiesto en `~/.local/share/vulkan/implicit_layer.d/flatlineondeck.json`. Es una capa implícita: no hace nada en los juegos que no lleven `FLATLINE_LAYER=1`.
-
-**Estado:** probada contra un driver y un compositor simulados (`layer/test_layer.cpp`: rejilla de 90 Hz, juego con frames de 10 a 70 ms y GPU que a veces termina despues del refresco pedido; ningun frame mostrado baja de N refrescos, para N=1-4). En la Deck, la v2 ya funciona en Yakuza 7. La v1.3 corrige los frames que salian por debajo de la meta cuando la GPU terminaba tarde: ahora cada frame cuenta desde cuando se mostro de verdad el anterior.
-
-### Compilar la capa
+Con el modo diagnóstico activado, juega un rato, cierra el juego y ejecuta en Konsole:
 
 ```bash
-./layer/build.sh /ruta/a/zig      # -> bin/libflatline_layer.so (Linux x86_64, glibc >= 2.17)
+grep -h flatline ~/steam-*.log | tail -20
 ```
 
-Necesita [Zig](https://ziglang.org) (compila para Linux también desde Windows) y las cabeceras de Vulkan de Khronos (Vulkan-Headers) descomprimidas en `layer/third_party/extract/`. La librería solo depende de la glibc del sistema y solo exporta `vkNegotiateLoaderLayerInterfaceVersion`.
+Debería aparecer `display timing de gamescope: si`, `ritmo: rejilla de pantalla` y líneas como esta:
 
-## Gráfica en pantalla
+```
+pantalla: 150 frames, minimo 33.33 ms, maximo 44.44 ms, por debajo de la meta: 0, llegaron tarde (GPU/CPU): 3
+```
 
-FlatlineonDeck puede reescribir la configuración de `mangoapp`, el overlay de rendimiento de Steam:
+- **"por debajo de la meta"** debería ser siempre 0.
+- **"llegaron tarde"** son frames que el juego no terminó a tiempo. Salen por encima de la meta, y es falta de margen de hardware, no de la capa. Ayuda fijar la GPU en Rendimiento → *Control manual de frecuencia de GPU* → 1600 MHz, o bajar algún ajuste gráfico.
 
-- **Estilo:** mínimo (FPS, ms y gráfica) o completo (más CPU, GPU, temperaturas, consumo, RAM y batería).
-- **0.1% y 0.01% low:** los FPS de los frames más lentos (`fps_metrics`).
-- **Aviso de meta:** muestra `Meta 33.33 ms` y colorea los FPS: verde en la meta, naranja si no llega, rojo si va más rápido (el VSync no está actuando).
+La capa se instala en `~/.local/share/flatlineondeck/` y su manifiesto en `~/.local/share/vulkan/implicit_layer.d/flatlineondeck.json`. Para quitarla, pulsa **Desinstalar capa** en el plugin o borra esos dos archivos.
 
-Al apagarla se restaura la configuración que tenía Steam, aunque Decky se haya reiniciado entremedias. Si no encuentra el archivo, activa una vez el overlay de rendimiento de Steam.
+### Método alternativo: VSync de DXVK
 
-Para comprobar el ritmo real, el overlay de Steam en nivel 4 muestra la línea **App**: con todo bien, su mínimo no debería bajar de la meta.
+Solo para juegos DirectX 9, 10 y 11, y solo si el juego va **en ventana o ventana sin bordes**. No necesita la capa; usa `dxgi.syncInterval=N` y `d3d9.presentInterval=N`.
 
-## Qué NO hace (a propósito)
+## Gráfica en pantalla (opcional)
 
-Hasta la v0.7 el plugin cambiaba en tiempo real el limitador de gamescope, los Hz y la frecuencia de la GPU al abrir y cerrar cada juego. Eso coincidió con cuelgues al cerrar juegos, y no daba el ritmo que se buscaba. La v1 no toca nada al abrir ni al cerrar juegos: solo genera el comando, lee los Hz sin cambiarlos y, si lo activas, la gráfica.
+El plugin puede reescribir la configuración de `mangoapp`, el overlay de rendimiento de Steam:
 
-## Compilar e instalar
+- **Estilo** mínimo o completo, y **posición**.
+- **0.1% y 0.01% low** (`fps_metrics`).
+- **Aviso de meta:** muestra `Meta 33.33 ms` y colorea los FPS: verde en la meta, naranja si no llega, rojo si va más rápido.
 
-Necesitas Node 18+ y pnpm.
+Al apagarla se restaura lo que tenía Steam.
+
+---
+
+## Compilar
+
+### Plugin
+
+Necesita Node 18+ y pnpm.
 
 ```bash
-./scripts/package.sh        # pnpm install + build + FlatlineonDeck.zip
+./scripts/package.sh          # Linux  -> release/FlatlineonDeck-vX.Y.Z.zip
+```
+```powershell
+.\scripts\package.ps1         # Windows -> release\FlatlineonDeck-vX.Y.Z.zip
 ```
 
-En la Deck: Decky → Ajustes → **Developer mode** → Developer → **Install Plugin from ZIP**.
+### Capa Vulkan
 
-## Checklist de prueba en la Deck
+Necesita [Zig](https://ziglang.org), que compila para Linux también desde Windows, y las cabeceras [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) descomprimidas en `layer/third_party/extract/Vulkan-Headers-main/`.
 
-1. [ ] Con la meta de 30 FPS y el comando pegado, la línea **App** del overlay de Steam no baja de 33,3 ms al correr por una zona pesada.
-2. [ ] Al poner la pantalla a 60 Hz en la OLED, el panel avisa.
-3. [ ] Copiar comando funciona en modo juego (o el archivo aparece en Descargas).
-4. [ ] La gráfica aparece y desaparece con el interruptor, y al apagarla vuelve el overlay de Steam que había.
-5. [ ] Cerrar el juego no cuelga nada.
-6. [ ] Capa: con `FLATLINE_LAYER=1 FLATLINE_INTERVAL=3` en un juego DX12 (o Yakuza 7 en pantalla completa), la línea **App** no baja de 33,3 ms y el juego no pasa de 30 FPS.
-7. [ ] Capa: con `FLATLINE_DEBUG=1`, el log de Proton muestra `display timing de gamescope: si`, `ritmo: rejilla de pantalla` y líneas `pantalla: ... minimo 33.33 ms ... por debajo de la meta: 0, llegaron tarde (GPU/CPU): X`. Los que llegan tarde suben por encima de la meta: eso es falta de margen de hardware, no de la capa.
+```bash
+./layer/build.sh /ruta/a/zig  # -> bin/libflatline_layer.so (Linux x86_64, glibc >= 2.17)
+```
+
+La librería solo depende de la glibc del sistema y solo exporta `vkNegotiateLoaderLayerInterfaceVersion`.
+
+### Pruebas de la capa
+
+`layer/test_layer.cpp` compila la capa junto a un driver Vulkan y un compositor simulados. La rejilla es de 90 Hz, el juego tarda entre 10 y 70 ms por frame y la GPU a veces termina después del refresco pedido. La prueba comprueba que **ningún frame mostrado baja de N refrescos**, para N = 1-4 y en los dos modos.
+
+```bash
+zig c++ -std=c++17 -I layer/third_party/extract/Vulkan-Headers-main/include layer/test_layer.cpp -o test_layer && ./test_layer
+```
+
+## Estado
+
+- Probado en una **Steam Deck OLED con SteamOS 3.9**, sobre todo con Yakuza: Like a Dragon (DirectX 11) con mods.
+- La **v1.3.1** (cuenta desde el refresco real) pasa las pruebas simuladas, pero aún falta confirmarla en la Deck.
+- No probado en la Deck LCD ni con juegos Vulkan nativos.
+
+## Licencia
+
+MIT. Ver [LICENSE](LICENSE).

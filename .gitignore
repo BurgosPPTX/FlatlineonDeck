@@ -6,3 +6,4 @@ layer/third_party/
 *.exe
 __pycache__/
 *.zip
+!release/*.zip
