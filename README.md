@@ -1,6 +1,6 @@
 # FlatlineonDeck
 
-Plugin de [Decky Loader](https://decky.xyz) para Steam Deck que hace que cada frame se quede en pantalla **al menos** el tiempo de la meta y nunca menos. Con la pantalla a 90 Hz y meta de 30 FPS, cada frame dura 33,33 ms o más. Nunca 11 o 22 ms.
+Plugin de [Decky Loader](https://decky.xyz) para Steam Deck que hace que cada frame se quede en pantalla **al menos** el tiempo de la meta y nunca menos. Con la pantalla a 90 Hz puedes elegir entre tres metas: **30, 45 o 90 FPS**. Cada frame dura como mínimo **33,33, 22,22 u 11,11 ms**, respectivamente, y nunca menos.
 
 > [!WARNING]
 > **Proyecto vibecodeado.** Casi todo el código lo escribió una IA (Claude, de Anthropic) a partir de las pruebas y las indicaciones de su autor en una Steam Deck OLED. El código no ha pasado ninguna auditoría y solo se ha probado en una Deck OLED con SteamOS 3.9, sobre todo con Uncharted 4 (Uncharted: Colección Legado de los Ladrones, DirectX 12). Incluye una capa Vulkan que se carga dentro del proceso del juego. Los juegos con anticheat pueden no llevarse bien con ella, igual que con MangoHud. Úsalo bajo tu responsabilidad.
