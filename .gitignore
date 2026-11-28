@@ -1,0 +1,8 @@
+node_modules/
+dist/
+out/
+FlatlineonDeck.zip
+layer/third_party/
+*.exe
+__pycache__/
+*.zip

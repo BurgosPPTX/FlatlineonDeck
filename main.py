@@ -1,0 +1,539 @@
+"""
+FlatlineonDeck - backend de Decky Loader (v1).
+
+Idea: cada frame tiene que quedarse en pantalla al menos N refrescos y nunca
+menos. Con la pantalla a 90 Hz:
+    90 FPS = 1 refresco  (11,11 ms)
+    45 FPS = 2 refrescos (22,22 ms)
+    30 FPS = 3 refrescos (33,33 ms)
+
+Eso lo hace la sincronizacion vertical de DXVK (dxgi.syncInterval / d3d9.presentInterval),
+que se pone en el comando de lanzamiento del juego. Si un frame llega tarde se
+muestra mas tiempo, pero los siguientes no se adelantan para "recuperar":
+el frametime puede subir por encima de la meta, nunca bajar.
+
+El plugin NO toca nada al abrir o cerrar juegos (ni gamescope, ni la GPU, ni los
+Hz). Solo:
+  - guarda la configuracion y deja el comando en ~/Downloads,
+  - lee (sin escribir) a cuantos Hz esta la pantalla,
+  - opcionalmente reescribe la config de mangoapp (la grafica de Steam).
+"""
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+
+import decky
+
+
+def _decky_attr(*names, default=None):
+    """Lee la primera constante de Decky que exista (los nombres cambian entre versiones)."""
+    for name in names:
+        value = getattr(decky, name, None)
+        if value:
+            return value
+    return default
+
+
+DECKY_USER = _decky_attr("DECKY_USER", default="deck")
+DECKY_USER_HOME = _decky_attr("DECKY_USER_HOME", default=f"/home/{DECKY_USER}")
+SETTINGS_DIR = _decky_attr(
+    "DECKY_PLUGIN_SETTINGS_DIR", "DECKY_SETTINGS_DIR",
+    default=os.path.join(DECKY_USER_HOME, "homebrew", "settings", "FlatlineonDeck"),
+)
+SETTINGS_PATH = os.path.join(SETTINGS_DIR, "settings.json")
+OVERLAY_BACKUP_PATH = os.path.join(SETTINGS_DIR, "mangoapp_backup.conf")
+LAUNCH_FILE = os.path.join(DECKY_USER_HOME, "Downloads", "flatlineondeck-comando.txt")
+WATCH_INTERVAL = 2.0
+SESSION_REFRESH_TICKS = 15  # re-buscar la config de mangoapp cada ~30 s
+
+MIN_FPS = 15
+METHODS = {"dxvk", "layer"}  # dxvk = VSync de DXVK; layer = capa Vulkan de FlatlineonDeck
+
+# Capa Vulkan propia (layer/flatline_layer.cpp). Va dentro del plugin y se instala
+# en la carpeta del usuario como capa implicita: solo se activa con FLATLINE_LAYER=1.
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+LAYER_BUNDLED = os.path.join(PLUGIN_DIR, "bin", "libflatline_layer.so")
+LAYER_LIB = os.path.join(DECKY_USER_HOME, ".local", "share", "flatlineondeck", "libflatline_layer.so")
+LAYER_JSON = os.path.join(DECKY_USER_HOME, ".local", "share", "vulkan", "implicit_layer.d",
+                          "flatlineondeck.json")
+LAYER_NAME = "VK_LAYER_FLATLINE_pacing"
+MOD_DLLS = {"dinput8", "dxgi", "d3d11", "d3d9", "winmm", "version", "dsound", "winhttp",
+            "d3dcompiler_47"}
+CUSTOM_DLL_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,39}$")  # otros DLL escritos a mano
+
+OVERLAY_MARK = "# flatlineondeck-overlay"
+OVERLAY_MARKS = (OVERLAY_MARK, "# framelock-overlay")  # marcas de versiones antiguas
+
+DEFAULT_SETTINGS = {
+    # Refrescos por frame (1 = 90 FPS, 2 = 45, 3 = 30 con la pantalla a 90 Hz).
+    "interval": 3,
+    "method": "dxvk",
+    "mods": [],
+    "custom_dlls": [],
+    "proton_log": False,
+    "overlay": {"enabled": False, "style": "minimal", "position": "top-left",
+                "lows": True, "warn": True},
+}
+
+# product_name de /sys/class/dmi/id -> pantalla interna
+PANELS = {
+    "Jupiter": {"name": "LCD", "max_hz": 60},
+    "Galileo": {"name": "OLED", "max_hz": 90},
+}
+
+OVERLAY_STYLES = {
+    "minimal": ["fps", "frametime", "frame_timing=1", "cpu_stats=0", "gpu_stats=0"],
+    "full": ["fps", "frametime", "frame_timing=1", "cpu_stats", "cpu_temp", "gpu_stats",
+             "gpu_temp", "gpu_power", "ram", "battery"],
+}
+POSITIONS = {"top-left", "top-right", "top-center", "bottom-left", "bottom-right"}
+WARN_COLORS = {"slow": "FFA500", "ok": "39F900", "fast": "FF3B30"}  # naranja, verde, rojo
+
+
+# ---------------------------------------------------------------- utilidades
+
+def detect_panel():
+    try:
+        with open("/sys/class/dmi/id/product_name") as f:
+            product = f.read().strip()
+    except OSError:
+        product = ""
+    panel = dict(PANELS.get(product, {"name": "Desconocida", "max_hz": 60}))
+    panel["product"] = product
+    return panel
+
+
+def fps_options(refresh_hz):
+    """Las metas con ritmo exacto: refresco / N, con N entero y resultado entero."""
+    options = []
+    for interval in (1, 2, 3):  # 90/45/30 a 90 Hz; 60/30/20 a 60 Hz
+        if refresh_hz % interval == 0 and refresh_hz // interval >= MIN_FPS:
+            options.append({"interval": interval, "fps": refresh_hz // interval})
+    return options
+
+
+def warn_thresholds(target):
+    """Margen alrededor de la meta antes de cambiar de color (5 %, minimo 1 FPS)."""
+    margin = max(1, round(target * 0.05))
+    return target - margin, target + margin
+
+
+def read_environ(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return {}
+    env = {}
+    for item in raw.split(b"\0"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            env[k.decode(errors="ignore")] = v.decode(errors="ignore")
+    return env
+
+
+def find_session_env():
+    """DISPLAY / XAUTHORITY de Steam y la config de mangoapp, leidos de /proc."""
+    priority = {"steam": 0, "gamescope": 1, "gamescope-sessi": 1, "mangoapp": 2}
+    best, found = {}, {}
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        pids = []
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                comm = f.read().strip()
+        except OSError:
+            continue
+        if comm not in priority:
+            continue
+        env = read_environ(pid)
+        for key in ("DISPLAY", "XAUTHORITY"):
+            if key in env and (key not in best or priority[comm] < best[key][0]):
+                best[key] = (priority[comm], env[key])
+        cfg = env.get("MANGOHUD_CONFIGFILE")
+        if cfg and (comm == "mangoapp" or "MANGOHUD_CONFIGFILE" not in found):
+            found["MANGOHUD_CONFIGFILE"] = cfg
+    for key, (_, value) in best.items():
+        found[key] = value
+    return found
+
+
+def _user_ids():
+    try:
+        import pwd
+        pw = pwd.getpwnam(DECKY_USER)
+        return pw.pw_uid, pw.pw_gid
+    except Exception:
+        return None
+
+
+def ensure_user_dir(path):
+    """Crea las carpetas que falten y se las da al usuario (Decky corre como root)."""
+    missing = []
+    current = path
+    while current and not os.path.isdir(current):
+        missing.append(current)
+        current = os.path.dirname(current)
+    os.makedirs(path, exist_ok=True)
+    ids = _user_ids()
+    if ids:
+        for d in missing:
+            try:
+                os.chown(d, *ids)
+            except OSError:
+                pass
+
+
+def file_sha256(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def layer_manifest():
+    return {
+        "file_format_version": "1.0.0",
+        "layer": {
+            "name": LAYER_NAME,
+            "type": "GLOBAL",
+            "library_path": LAYER_LIB,
+            "api_version": "1.4.0",
+            "implementation_version": "1",
+            "description": "FlatlineonDeck: cada frame se queda en pantalla al menos N refrescos",
+            "functions": {
+                "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
+            },
+            "enable_environment": {"FLATLINE_LAYER": "1"},
+            "disable_environment": {"DISABLE_FLATLINE_LAYER": "1"},
+        },
+    }
+
+
+def layer_status():
+    bundled = file_sha256(LAYER_BUNDLED)
+    installed = file_sha256(LAYER_LIB)
+    return {
+        "bundled": bundled is not None,
+        "installed": installed is not None and os.path.exists(LAYER_JSON),
+        "up_to_date": installed is not None and installed == bundled,
+        "path": LAYER_LIB,
+    }
+
+
+def install_layer():
+    if not os.path.exists(LAYER_BUNDLED):
+        raise FileNotFoundError("Este plugin no trae bin/libflatline_layer.so")
+    ensure_user_dir(os.path.dirname(LAYER_LIB))
+    ensure_user_dir(os.path.dirname(LAYER_JSON))
+    tmp = LAYER_LIB + ".tmp"
+    shutil.copyfile(LAYER_BUNDLED, tmp)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, LAYER_LIB)  # reemplazo atomico: un juego abierto sigue con la version vieja
+    with open(LAYER_JSON, "w") as f:
+        json.dump(layer_manifest(), f, indent=2)
+    ids = _user_ids()
+    if ids:
+        for path in (LAYER_LIB, LAYER_JSON):
+            try:
+                os.chown(path, *ids)
+            except OSError:
+                pass
+    decky.logger.info(f"Capa instalada en {LAYER_LIB}")
+
+
+def uninstall_layer():
+    for path in (LAYER_JSON, LAYER_LIB):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    decky.logger.info("Capa desinstalada")
+
+
+def write_user_file(path, text):
+    """Escribe un archivo en el home del usuario y se lo da a el (Decky corre como root)."""
+    try:
+        ensure_user_dir(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write(text)
+        try:
+            import pwd
+            pw = pwd.getpwnam(DECKY_USER)
+            os.chown(path, pw.pw_uid, pw.pw_gid)
+        except Exception:
+            pass
+        return path
+    except OSError as e:
+        decky.logger.exception(f"No se pudo escribir {path}")
+        return f"(no se pudo guardar: {e})"
+
+
+# ------------------------------------------------------------------- plugin
+
+class Plugin:
+    async def _main(self):
+        self._ensure_init()
+
+    def _ensure_init(self):
+        # Decky puede llamar a get_state antes de que termine _main.
+        if getattr(self, "_initialized", False):
+            return
+        self._initialized = True
+        self.settings = self._load_settings()
+        self.panel = detect_panel()
+        self.session = find_session_env()
+        self.overlay_backup = self._load_overlay_backup()
+        self._ticks = 0
+        self.watch_task = asyncio.get_event_loop().create_task(self._watch())
+        decky.logger.info(f"FlatlineonDeck iniciado. Pantalla: {self.panel}. Sesion: {self.session}")
+
+    async def _unload(self):
+        if getattr(self, "watch_task", None):
+            self.watch_task.cancel()
+        await asyncio.to_thread(self._restore_overlay)
+        decky.logger.info("FlatlineonDeck descargado")
+
+    async def _uninstall(self):
+        pass
+
+    # ---------------- ajustes
+    def _load_settings(self):
+        data = json.loads(json.dumps(DEFAULT_SETTINGS))
+        try:
+            with open(SETTINGS_PATH) as f:
+                stored = json.load(f)
+            for key in data:
+                if key in stored:
+                    if isinstance(data[key], dict) and isinstance(stored[key], dict):
+                        data[key].update(stored[key])
+                    else:
+                        data[key] = stored[key]
+        except FileNotFoundError:
+            pass
+        except Exception:
+            decky.logger.exception("No se pudieron leer los ajustes; usando valores por defecto")
+        return data
+
+    def _save_settings(self):
+        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.settings, f, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+
+    def _valid_interval(self, interval):
+        allowed = [o["interval"] for o in fps_options(self.panel["max_hz"])]
+        try:
+            interval = int(interval)
+        except (TypeError, ValueError):
+            return allowed[-1]
+        return interval if interval in allowed else allowed[-1]
+
+    def _target_fps(self):
+        return self.panel["max_hz"] // self._valid_interval(self.settings["interval"])
+
+    def _state(self):
+        return {
+            "panel": self.panel,
+            "options": fps_options(self.panel["max_hz"]),
+            "interval": self._valid_interval(self.settings["interval"]),
+            "method": self.settings["method"] if self.settings["method"] in METHODS else "dxvk",
+            "layer": layer_status(),
+            "target_fps": self._target_fps(),
+            "mods": self.settings["mods"],
+            "custom_dlls": self.settings["custom_dlls"],
+            "proton_log": self.settings["proton_log"],
+            "overlay": self.settings["overlay"],
+            "overlay_file": self.session.get("MANGOHUD_CONFIGFILE"),
+            "current_hz": self._read_current_hz(),
+        }
+
+    # ---------------- lectura de los Hz actuales (solo lectura)
+    def _read_current_hz(self):
+        """Lee GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK de la pantalla de Steam. No escribe nada."""
+        env = {"PATH": "/usr/bin:/bin", "DISPLAY": self.session.get("DISPLAY", ":0"),
+               "HOME": DECKY_USER_HOME, "LANG": "C"}
+        if "XAUTHORITY" in self.session:
+            env["XAUTHORITY"] = self.session["XAUTHORITY"]
+        try:
+            p = subprocess.run(["xprop", "-root", "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK"],
+                               env=env, capture_output=True, text=True, timeout=3, user=DECKY_USER)
+        except Exception:
+            return None
+        m = re.search(r"=\s*(\d+)", p.stdout) if p.returncode == 0 else None
+        return int(m.group(1)) if m else None
+
+    # ---------------- overlay (mangoapp)
+    def _overlay_text(self):
+        ov = self.settings["overlay"]
+        lines = [OVERLAY_MARK, "legacy_layout=0", "horizontal", "hud_compact",
+                 "background_alpha=0.4", "round_corners=8", "font_size=20",
+                 f"position={ov['position']}"]
+        target = self._target_fps()
+        if ov.get("warn", True):
+            lo, hi = warn_thresholds(target)
+            lines.append(f"custom_text=Meta {1000.0 / target:.2f} ms")
+            lines += ["fps_color_change", f"fps_value={lo},{hi}",
+                      f"fps_color={WARN_COLORS['slow']},{WARN_COLORS['ok']},{WARN_COLORS['fast']}"]
+        lines += OVERLAY_STYLES.get(ov["style"], OVERLAY_STYLES["minimal"])
+        if ov.get("lows", True):
+            lines.append("fps_metrics=0.001,0.0001")  # 0.1% y 0.01% low
+        return "\n".join(lines) + "\n"
+
+    def _overlay_path(self):
+        path = self.session.get("MANGOHUD_CONFIGFILE")
+        return path if path and os.path.exists(path) else None
+
+    @staticmethod
+    def _write_in_place(path, text):
+        # Escribir sobre el mismo inodo para que el inotify de mangoapp lo detecte.
+        with open(path, "r+" if os.path.exists(path) else "w") as f:
+            f.seek(0)
+            f.write(text)
+            f.truncate()
+
+    def _enforce_overlay(self):
+        if not self.settings["overlay"]["enabled"]:
+            return
+        path = self._overlay_path()
+        if not path:
+            return
+        try:
+            with open(path) as f:
+                current = f.read()
+        except OSError:
+            return
+        wanted = self._overlay_text()
+        if current == wanted:
+            return
+        if not current.startswith(OVERLAY_MARKS):
+            self._save_overlay_backup(current)  # lo que escribio Steam
+        self._write_in_place(path, wanted)
+
+    def _restore_overlay(self):
+        path = self._overlay_path()
+        if not path:
+            return
+        try:
+            with open(path) as f:
+                current = f.read()
+            if current.startswith(OVERLAY_MARKS):
+                self._write_in_place(path, self.overlay_backup or "no_display\n")
+                self._save_overlay_backup(None)
+        except OSError:
+            decky.logger.exception("No se pudo restaurar la config de mangoapp")
+
+    @staticmethod
+    def _load_overlay_backup():
+        try:
+            with open(OVERLAY_BACKUP_PATH) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _save_overlay_backup(self, text):
+        """Guarda (o borra, con None) la copia de la config de Steam en disco."""
+        self.overlay_backup = text
+        try:
+            if text is None:
+                if os.path.exists(OVERLAY_BACKUP_PATH):
+                    os.remove(OVERLAY_BACKUP_PATH)
+                return
+            os.makedirs(SETTINGS_DIR, exist_ok=True)
+            tmp = OVERLAY_BACKUP_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(text)
+            os.replace(tmp, OVERLAY_BACKUP_PATH)
+        except OSError:
+            decky.logger.exception("No se pudo guardar la copia de la config de mangoapp")
+
+    # ---------------- bucle (solo la grafica)
+    def _tick(self):
+        self._ticks += 1
+        if self._ticks % SESSION_REFRESH_TICKS == 0 or not self._overlay_path():
+            self.session = find_session_env()
+        self._enforce_overlay()
+
+    async def _watch(self):
+        while True:
+            try:
+                await asyncio.sleep(WATCH_INTERVAL)
+                await asyncio.to_thread(self._tick)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                decky.logger.exception("Error en el bucle de FlatlineonDeck")
+
+    # ---------------- API para el frontend
+    async def get_state(self):
+        self._ensure_init()
+        self.session = await asyncio.to_thread(find_session_env)
+        return await asyncio.to_thread(self._state)
+
+    async def save_config(self, config, command, game_name=None):
+        """Guarda la meta y los mods, y deja el comando en ~/Downloads para copiarlo."""
+        self._ensure_init()
+        self.settings["interval"] = self._valid_interval(config.get("interval"))
+        if config.get("method") in METHODS:
+            self.settings["method"] = config["method"]
+        self.settings["mods"] = [m for m in config.get("mods", []) if m in MOD_DLLS]
+        custom = []
+        for d in config.get("custom_dlls", []) or []:
+            d = str(d).strip().lower()
+            if d.endswith(".dll"):
+                d = d[:-4]
+            if CUSTOM_DLL_RE.match(d) and d not in custom:
+                custom.append(d)
+        self.settings["custom_dlls"] = custom[:16]
+        self.settings["proton_log"] = bool(config.get("proton_log", False))
+        self._save_settings()
+        text = (
+            "Comando de lanzamiento generado por FlatlineonDeck\n"
+            f"Juego: {game_name or '-'}\n"
+            f"Meta: {self._target_fps()} FPS con la pantalla a {self.panel['max_hz']} Hz\n\n"
+            "Copia la linea de abajo en Steam > juego > Propiedades > General > Opciones de lanzamiento\n"
+            "(sustituye lo que haya, ya incluye los mods que marcaste) y reinicia el juego.\n\n"
+            f"{str(command)[:2000]}\n"
+        )
+        path = await asyncio.to_thread(write_user_file, LAUNCH_FILE, text)
+        return {"path": path, "state": await asyncio.to_thread(self._state)}
+
+    async def install_layer(self):
+        self._ensure_init()
+        await asyncio.to_thread(install_layer)
+        return await asyncio.to_thread(self._state)
+
+    async def uninstall_layer(self):
+        self._ensure_init()
+        await asyncio.to_thread(uninstall_layer)
+        return await asyncio.to_thread(self._state)
+
+    async def set_overlay(self, overlay):
+        self._ensure_init()
+        ov = self.settings["overlay"]
+        ov["enabled"] = bool(overlay.get("enabled", ov["enabled"]))
+        if overlay.get("style") in OVERLAY_STYLES:
+            ov["style"] = overlay["style"]
+        if overlay.get("position") in POSITIONS:
+            ov["position"] = overlay["position"]
+        for key in ("lows", "warn"):
+            if key in overlay:
+                ov[key] = bool(overlay[key])
+        self._save_settings()
+        self.session = await asyncio.to_thread(find_session_env)
+        if ov["enabled"]:
+            await asyncio.to_thread(self._enforce_overlay)
+        else:
+            await asyncio.to_thread(self._restore_overlay)
+        return await asyncio.to_thread(self._state)

@@ -1,0 +1,344 @@
+import {
+  ButtonItem,
+  DropdownItem,
+  Field,
+  PanelSection,
+  PanelSectionRow,
+  Router,
+  TextField,
+  ToggleField,
+  staticClasses,
+} from "@decky/ui";
+import { callable, definePlugin, toaster } from "@decky/api";
+import { useEffect, useState } from "react";
+import { FaWaveSquare } from "react-icons/fa";
+import {
+  METHOD_HELP, METHOD_OPTIONS, MOD_DLLS, LaunchConfig, Method, buildLaunchCommand, copyText, parseDlls,
+} from "./launchCommand";
+
+interface Panel { name: string; max_hz: number; product: string }
+interface FpsOption { interval: number; fps: number }
+interface Overlay { enabled: boolean; style: string; position: string; lows: boolean; warn: boolean }
+interface State {
+  panel: Panel; options: FpsOption[]; interval: number; target_fps: number;
+  mods: string[]; proton_log: boolean; method: Method; custom_dlls: string[];
+  layer: { bundled: boolean; installed: boolean; up_to_date: boolean; path: string };
+  overlay: Overlay; overlay_file: string | null; current_hz: number | null;
+}
+
+const getState = callable<[], State>("get_state");
+const saveConfig = callable<[LaunchConfig, string, string | null], { path: string; state: State }>("save_config");
+const setOverlay = callable<[Overlay], State>("set_overlay");
+const installLayer = callable<[], State>("install_layer");
+const uninstallLayer = callable<[], State>("uninstall_layer");
+
+// ------------------------------------------------------------- helpers
+
+function currentGameName(): string | null {
+  const a: any = (Router as any).MainRunningApp;
+  return a ? a.display_name ?? `App ${a.appid}` : null;
+}
+
+function toast(body: string) {
+  toaster.toast({ title: "FlatlineonDeck", body });
+}
+
+function optionLabel(o: FpsOption): string {
+  const ms = (1000 / o.fps).toFixed(2);
+  return `${o.fps} FPS · ${ms} ms · ${o.interval} refresco${o.interval > 1 ? "s" : ""}`;
+}
+
+// Igual que warn_thresholds() en main.py: 5 % de margen, mínimo 1 FPS.
+function warnText(fps: number): string {
+  const m = Math.max(1, Math.round(fps * 0.05));
+  return `Meta ${(1000 / fps).toFixed(2)} ms. FPS en verde en la meta, naranja por debajo de ${fps - m} ` +
+    `(frames que tardan más), rojo por encima de ${fps + m} (el VSync no está actuando).`;
+}
+
+const STYLE_OPTIONS = [
+  { data: "minimal", label: "Mínimo: FPS + gráfica" },
+  { data: "full", label: "Completo: + CPU/GPU/temp/batería" },
+];
+const POSITION_OPTIONS = [
+  { data: "top-left", label: "Arriba izquierda" },
+  { data: "top-center", label: "Arriba centro" },
+  { data: "top-right", label: "Arriba derecha" },
+  { data: "bottom-left", label: "Abajo izquierda" },
+  { data: "bottom-right", label: "Abajo derecha" },
+];
+
+// ------------------------------------------------------------- UI
+
+function Content() {
+  const [state, setState] = useState<State | null>(null);
+  const [config, setConfig] = useState<LaunchConfig | null>(null);
+  const [showMods, setShowMods] = useState(false);
+  const [customText, setCustomText] = useState("");
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const load = () => {
+    setLoadError(null);
+    const timeout = new Promise<never>((_, rej) =>
+      setTimeout(() => rej(new Error("El backend no responde (¿no arrancó main.py?)")), 8000));
+    Promise.race([getState(), timeout])
+      .then((s) => {
+        setState(s);
+        setConfig({ interval: s.interval, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls });
+        setCustomText(s.custom_dlls.join(", "));
+        setShowMods(s.mods.length > 0 || s.custom_dlls.length > 0);
+      })
+      .catch((e) => setLoadError(String(e?.message ?? e)));
+  };
+  useEffect(load, []);
+
+  if (loadError) {
+    return (
+      <PanelSection title="Error">
+        <PanelSectionRow>
+          <Field label="⚠ FlatlineonDeck no pudo cargar" description={loadError} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={load}>Reintentar</ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+    );
+  }
+  if (!state || !config) {
+    return <PanelSection><PanelSectionRow><Field label="Cargando…" /></PanelSectionRow></PanelSection>;
+  }
+
+  const panel = state.panel;
+  const command = buildLaunchCommand(config, panel.max_hz);
+  const chosen = state.options.find((o) => o.interval === config.interval) ?? state.options[state.options.length - 1];
+  const hzOk = state.current_hz === null || state.current_hz === panel.max_hz;
+
+  const update = (patch: Partial<LaunchConfig>) => {
+    const next = { ...config, ...patch };
+    setConfig(next);
+    // Se guarda al momento para que no se pierda al cerrar el panel.
+    saveConfig(next, buildLaunchCommand(next, panel.max_hz), currentGameName())
+      .then((r) => setState(r.state))
+      .catch(() => {});
+  };
+
+  const layerAction = async () => {
+    try {
+      const remove = state.layer.installed && state.layer.up_to_date;
+      setState(remove ? await uninstallLayer() : await installLayer());
+      toast(remove ? "Capa desinstalada." : "Capa instalada. Pega el comando y reinicia el juego.");
+    } catch (e) {
+      toast(`Error con la capa: ${e}`);
+    }
+  };
+
+  const toggleMod = (id: string, on: boolean) =>
+    update({ mods: on ? [...config.mods, id] : config.mods.filter((m) => m !== id) });
+
+  const copyCommand = async () => {
+    const copied = await copyText(command);
+    let path = "";
+    try {
+      path = (await saveConfig(config, command, currentGameName())).path;
+    } catch {
+      // El archivo es solo un respaldo: si falla, el comando sigue en pantalla.
+    }
+    toast(copied
+      ? "Comando copiado. Pégalo en Propiedades → Opciones de lanzamiento y reinicia el juego."
+      : `No pude copiarlo al portapapeles.${path ? ` Lo dejé en ${path}` : ""}`);
+  };
+
+  const updateOverlay = async (patch: Partial<Overlay>) => {
+    try {
+      setState(await setOverlay({ ...state.overlay, ...patch }));
+    } catch (e) {
+      toast(`Error: ${e}`);
+    }
+  };
+
+  return (
+    <>
+      <PanelSection title="Ritmo">
+        <PanelSectionRow>
+          <Field
+            label={`Pantalla ${panel.name} · ${panel.max_hz} Hz`}
+            description={
+              state.current_hz === null
+                ? "No pude leer los Hz actuales."
+                : hzOk
+                  ? `Ahora a ${state.current_hz} Hz ✓`
+                  : `⚠ Ahora está a ${state.current_hz} Hz. Pon ${panel.max_hz} Hz en Rendimiento (y quita el límite de FPS de Steam), o la meta no será la que eliges.`
+            }
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem
+            label="Meta"
+            description={`Cada frame se queda en pantalla al menos ${chosen.interval} refresco${chosen.interval > 1 ? "s" : ""}: el frametime nunca baja de ${(1000 / chosen.fps).toFixed(2)} ms.`}
+            rgOptions={state.options.map((o) => ({ data: o.interval, label: optionLabel(o) }))}
+            selectedOption={config.interval}
+            onChange={(o) => update({ interval: o.data as number })}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem
+            label="Método"
+            description={METHOD_HELP[config.method]}
+            rgOptions={METHOD_OPTIONS}
+            selectedOption={config.method}
+            onChange={(o) => update({ method: o.data as Method })}
+          />
+        </PanelSectionRow>
+        {config.method === "layer" && (
+          <>
+            <PanelSectionRow>
+              <Field
+                label="Capa Vulkan"
+                description={
+                  !state.layer.bundled
+                    ? "⚠ Este paquete no trae la capa (bin/libflatline_layer.so)."
+                    : !state.layer.installed
+                      ? "No instalada. Instálala una vez; solo se activa en los juegos con FLATLINE_LAYER=1."
+                      : state.layer.up_to_date
+                        ? `Instalada ✓ (${state.layer.path})`
+                        : "Instalada, pero hay una versión nueva en el plugin: actualízala."
+                }
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem layout="below" disabled={!state.layer.bundled} onClick={layerAction}>
+                {state.layer.installed && state.layer.up_to_date ? "Desinstalar capa" : state.layer.installed ? "Actualizar capa" : "Instalar capa"}
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
+        )}
+      </PanelSection>
+
+      <PanelSection title="Mods">
+        <PanelSectionRow>
+          <ToggleField
+            label="Añadir mods"
+            description="DLLs que tus mods necesitan cargar en Proton"
+            checked={showMods}
+            onChange={setShowMods}
+          />
+        </PanelSectionRow>
+        {showMods && MOD_DLLS.map((m) => (
+          <PanelSectionRow key={m.id}>
+            <ToggleField
+              label={`${m.id}.dll`}
+              description={m.desc}
+              checked={config.mods.includes(m.id)}
+              onChange={(v) => toggleMod(m.id, v)}
+            />
+          </PanelSectionRow>
+        ))}
+        {showMods && (
+          <PanelSectionRow>
+            <TextField
+              label="Otros DLL"
+              description={`Separados por comas, p. ej. d3dcompiler_47, xinput1_3. Se cargan como el del mod (n,b).${config.custom_dlls.length ? ` Ahora: ${config.custom_dlls.join(", ")}` : ""}`}
+              value={customText}
+              onChange={(e) => {
+                setCustomText(e.target.value);
+                update({ custom_dlls: parseDlls(e.target.value) });
+              }}
+            />
+          </PanelSectionRow>
+        )}
+        {showMods && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Modo diagnóstico"
+              description={config.method === "layer"
+                ? "Añade PROTON_LOG=1 y FLATLINE_DEBUG=1: el log steam-<appid>.log de tu carpeta personal incluye las medidas de la capa. Quítalo cuando todo funcione."
+                : "PROTON_LOG=1: guarda steam-<appid>.log en tu carpeta personal para depurar mods. Quítalo cuando todo funcione."}
+              checked={config.proton_log}
+              onChange={(v) => update({ proton_log: v })}
+            />
+          </PanelSectionRow>
+        )}
+      </PanelSection>
+
+      <PanelSection title="Comando de lanzamiento">
+        <PanelSectionRow>
+          <Field label="Comando" description={command} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            description="Pégalo en Propiedades del juego → Opciones de lanzamiento (sustituyendo lo que haya) y reinicia el juego. Si no puedes pegar en modo juego, también queda en Descargas/flatlineondeck-comando.txt"
+            onClick={copyCommand}
+          >
+            Copiar comando
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <Field
+            label="Funciona con"
+            description={config.method === "layer"
+              ? "Cualquier juego que presente con Vulkan: DirectX 9-12 en Proton y Vulkan nativo. No OpenGL."
+              : "Juegos DirectX 9, 10 y 11 en Proton (DXVK), en ventana o ventana sin bordes."}
+          />
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title="Gráfica en pantalla">
+        <PanelSectionRow>
+          <ToggleField
+            label="Mostrar gráfica de frametime"
+            description={
+              state.overlay_file
+                ? "Se dibuja encima del juego con mangoapp"
+                : "No encuentro la config de mangoapp: activa una vez el overlay de rendimiento de Steam"
+            }
+            checked={state.overlay.enabled}
+            onChange={(v) => updateOverlay({ enabled: v })}
+          />
+        </PanelSectionRow>
+        {state.overlay.enabled && (
+          <>
+            <PanelSectionRow>
+              <DropdownItem
+                label="Estilo"
+                rgOptions={STYLE_OPTIONS}
+                selectedOption={state.overlay.style}
+                onChange={(o) => updateOverlay({ style: o.data })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <DropdownItem
+                label="Posición"
+                rgOptions={POSITION_OPTIONS}
+                selectedOption={state.overlay.position}
+                onChange={(o) => updateOverlay({ position: o.data })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="0.1% y 0.01% low"
+                description="Los FPS de los frames más lentos: muestran los tirones que la media esconde"
+                checked={state.overlay.lows}
+                onChange={(v) => updateOverlay({ lows: v })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="Aviso de meta"
+                description={warnText(state.target_fps)}
+                checked={state.overlay.warn}
+                onChange={(v) => updateOverlay({ warn: v })}
+              />
+            </PanelSectionRow>
+          </>
+        )}
+      </PanelSection>
+    </>
+  );
+}
+
+export default definePlugin(() => ({
+  name: "FlatlineonDeck",
+  titleView: <div className={staticClasses.Title}>FlatlineonDeck</div>,
+  content: <Content />,
+  icon: <FaWaveSquare />,
+}));

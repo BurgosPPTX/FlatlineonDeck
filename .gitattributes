@@ -1,0 +1,3 @@
+# El plugin se ejecuta en Linux: guardar siempre con saltos de linea LF.
+* text=auto eol=lf
+*.so binary

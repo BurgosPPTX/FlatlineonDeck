@@ -1,0 +1,211 @@
+// Prueba de la capa v2 contra un driver y un compositor simulados.
+//
+// El compositor muestra cada frame en el primer refresco (rejilla de 90 Hz con
+// un desfase cualquiera) que sea >= max(llegada, desiredPresentTime), como hace
+// gamescope con VK_GOOGLE_display_timing. El juego tarda entre 10 y 70 ms por
+// frame. Se comprueba que ningun frame mostrado dure menos de N refrescos.
+//
+//   zig c++ -std=c++17 -I <Vulkan-Headers>/include test_layer.cpp -o test_layer.exe
+
+#include "flatline_layer.cpp"
+
+#include <algorithm>
+#include <random>
+#include <string>
+
+#define CHECK(cond)                                                     \
+  do {                                                                  \
+    if (!(cond)) {                                                      \
+      fprintf(stderr, "FALLO %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      exit(1);                                                          \
+    }                                                                   \
+  } while (0)
+
+// ------------------------------------------------------------ reloj falso
+
+static int64_t g_sim = 1'000'000'000;
+static int64_t sim_now() { return g_sim; }
+static void sim_sleep_until(int64_t t) { if (t > g_sim) g_sim = t; }
+
+// ---------------------------------------------------------------- mocks
+
+struct Obj { void* dispatch; };
+static Obj g_inst{(void*)0x1111}, g_phys{(void*)0x1111}, g_dev{(void*)0x2222}, g_queue{(void*)0x2222};
+
+static const int64_t kP = 11'111'111;      // 90 Hz
+static const int64_t kPhase = 3'300'000;   // desfase de la rejilla del compositor
+static const int64_t kLatency = 1'000'000; // del present al compositor
+
+struct Mock {
+  bool offer_timing = true;
+  bool device_got_timing = false;
+  VkPresentModeKHR sc_mode = VK_PRESENT_MODE_MAX_ENUM_KHR;
+  std::vector<VkPastPresentationTimingGOOGLE> pending;  // aun no leidos por la capa
+  std::vector<int64_t> shown;                            // instantes en que se mostro cada frame
+  std::vector<int64_t> released;                         // instantes en que la capa solto cada frame
+  int64_t last_shown = 0;
+  bool saw_times = false;
+  int64_t gpu_time = 0;                                  // lo que tarda la GPU tras el present
+  std::vector<std::pair<int64_t, VkPastPresentationTimingGOOGLE>> inflight;  // aun no mostrados
+} M;
+
+static int64_t next_vblank(int64_t t) {
+  int64_t k = (t - kPhase + kP - 1) / kP;
+  return kPhase + k * kP;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m_CreateInstance(const VkInstanceCreateInfo*, const VkAllocationCallbacks*, VkInstance* i) { *i = (VkInstance)&g_inst; return VK_SUCCESS; }
+static VKAPI_ATTR void VKAPI_CALL m_DestroyInstance(VkInstance, const VkAllocationCallbacks*) {}
+static VKAPI_ATTR VkResult VKAPI_CALL m_EnumDevExt(VkPhysicalDevice, const char*, uint32_t* n, VkExtensionProperties* p) {
+  uint32_t count = M.offer_timing ? 2 : 1;
+  if (!p) { *n = count; return VK_SUCCESS; }
+  strcpy(p[0].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+  if (M.offer_timing) strcpy(p[1].extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+  *n = count; return VK_SUCCESS; }
+static VKAPI_ATTR VkResult VKAPI_CALL m_CreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks*, VkDevice* d) {
+  for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)
+    if (!strcmp(ci->ppEnabledExtensionNames[i], VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) M.device_got_timing = true;
+  *d = (VkDevice)&g_dev; return VK_SUCCESS; }
+static VKAPI_ATTR void VKAPI_CALL m_DestroyDevice(VkDevice, const VkAllocationCallbacks*) {}
+static VKAPI_ATTR VkResult VKAPI_CALL m_CreateSwapchain(VkDevice, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks*, VkSwapchainKHR* s) {
+  M.sc_mode = ci->presentMode; *s = (VkSwapchainKHR)(uintptr_t)0xABC0; return VK_SUCCESS; }
+static VKAPI_ATTR void VKAPI_CALL m_DestroySwapchain(VkDevice, VkSwapchainKHR, const VkAllocationCallbacks*) {}
+static VKAPI_ATTR VkResult VKAPI_CALL m_RefreshCycle(VkDevice, VkSwapchainKHR, VkRefreshCycleDurationGOOGLE* r) { r->refreshDuration = kP; return VK_SUCCESS; }
+static void release_feedback() {
+  // gamescope solo informa de un frame cuando ya se mostro
+  while (!M.inflight.empty() && M.inflight.front().first <= g_sim) {
+    M.pending.push_back(M.inflight.front().second);
+    M.inflight.erase(M.inflight.begin());
+  }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL m_PastTiming(VkDevice, VkSwapchainKHR, uint32_t* n, VkPastPresentationTimingGOOGLE* p) {
+  release_feedback();
+  if (!p) { *n = uint32_t(M.pending.size()); return VK_SUCCESS; }
+  uint32_t c = std::min<uint32_t>(*n, uint32_t(M.pending.size()));
+  for (uint32_t i = 0; i < c; i++) p[i] = M.pending[i];
+  M.pending.erase(M.pending.begin(), M.pending.begin() + c);
+  *n = c; return VK_SUCCESS; }
+static VKAPI_ATTR VkResult VKAPI_CALL m_Present(VkQueue, const VkPresentInfoKHR* p) {
+  int64_t desired = 0;
+  uint32_t id = 0;
+  for (auto* s = (const VkBaseInStructure*)p->pNext; s; s = s->pNext)
+    if (s->sType == VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE) {
+      auto* t = (const VkPresentTimesInfoGOOGLE*)s;
+      CHECK(t->swapchainCount == 1);
+      desired = int64_t(t->pTimes[0].desiredPresentTime);
+      id = t->pTimes[0].presentID;
+      M.saw_times = true;
+    }
+  M.released.push_back(g_sim);
+  // Compositor: primer refresco >= llegada y >= deseado, y nunca dos frames en el mismo refresco (FIFO).
+  int64_t t = std::max(g_sim + kLatency + M.gpu_time, desired);
+  if (M.last_shown) t = std::max(t, M.last_shown + 1);
+  int64_t shown = next_vblank(t);
+  M.last_shown = shown;
+  M.shown.push_back(shown);
+  M.inflight.push_back({shown, {id, uint64_t(desired), uint64_t(shown), uint64_t(shown), 0}});
+  return VK_SUCCESS; }
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m_gipa(VkInstance, const char* n) {
+  std::string s(n);
+#define R(name, fn) if (s == name) return (PFN_vkVoidFunction)&fn
+  R("vkCreateInstance", m_CreateInstance); R("vkDestroyInstance", m_DestroyInstance);
+  R("vkEnumerateDeviceExtensionProperties", m_EnumDevExt); R("vkCreateDevice", m_CreateDevice);
+  return nullptr; }
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m_gdpa(VkDevice, const char* n) {
+  std::string s(n);
+  R("vkDestroyDevice", m_DestroyDevice); R("vkCreateSwapchainKHR", m_CreateSwapchain);
+  R("vkDestroySwapchainKHR", m_DestroySwapchain); R("vkQueuePresentKHR", m_Present);
+  if (M.device_got_timing) { R("vkGetRefreshCycleDurationGOOGLE", m_RefreshCycle); R("vkGetPastPresentationTimingGOOGLE", m_PastTiming); }
+#undef R
+  return nullptr; }
+
+// ------------------------------------------------------------------ test
+
+static void run(uint32_t interval, bool timing) {
+  M = Mock();
+  M.offer_timing = timing;
+  g_interval = interval;
+  g_now = sim_now;
+  g_sleep_until = sim_sleep_until;
+  g_sim = 1'000'000'000;
+
+  VkNegotiateLayerInterface neg{LAYER_NEGOTIATE_INTERFACE_STRUCT, nullptr, 2};
+  CHECK(vkNegotiateLoaderLayerInterfaceVersion(&neg) == VK_SUCCESS);
+  auto gipa = neg.pfnGetInstanceProcAddr;
+  VkLayerInstanceLink ilink{nullptr, m_gipa, nullptr};
+  VkLayerInstanceCreateInfo ilci{VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, nullptr, VK_LAYER_LINK_INFO};
+  ilci.u.pLayerInfo = &ilink;
+  VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, &ilci};
+  VkInstance inst;
+  CHECK(((PFN_vkCreateInstance)gipa(nullptr, "vkCreateInstance"))(&ici, nullptr, &inst) == VK_SUCCESS);
+  VkLayerDeviceLink dlink{nullptr, m_gipa, m_gdpa};
+  VkLayerDeviceCreateInfo dlci{VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, nullptr, VK_LAYER_LINK_INFO};
+  dlci.u.pLayerInfo = &dlink;
+  const char* app_exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &dlci};
+  dci.enabledExtensionCount = 1;
+  dci.ppEnabledExtensionNames = app_exts;
+  VkDevice dev;
+  CHECK(((PFN_vkCreateDevice)gipa(inst, "vkCreateDevice"))((VkPhysicalDevice)&g_phys, &dci, nullptr, &dev) == VK_SUCCESS);
+  CHECK(M.device_got_timing == timing);  // la capa activa display timing solo si existe
+  CHECK(dci.ppEnabledExtensionNames == app_exts && dci.enabledExtensionCount == 1);  // sin tocar lo de la app
+
+  auto gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
+  VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+  sci.minImageCount = 3; sci.imageExtent = {1280, 800}; sci.imageArrayLayers = 1;
+  sci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+  VkSwapchainKHR sc;
+  CHECK(((PFN_vkCreateSwapchainKHR)gdpa(dev, "vkCreateSwapchainKHR"))(dev, &sci, nullptr, &sc) == VK_SUCCESS);
+  CHECK(M.sc_mode == VK_PRESENT_MODE_FIFO_KHR);
+
+  auto present = (PFN_vkQueuePresentKHR)gdpa(dev, "vkQueuePresentKHR");
+  std::mt19937 rng(1234 + interval);
+  std::uniform_int_distribution<int> ms(10, 45);
+  const int frames = 600;
+  for (int f = 0; f < frames; f++) {
+    int64_t work = int64_t(ms(rng)) * 1'000'000;
+    if (f % 37 == 0) work = 70'000'000;          // pico: frame muy tardio
+    g_sim += work;                                 // el juego prepara el frame (CPU)
+    // GPU: casi siempre rapida, a veces termina tarde (despues del refresco pedido)
+    M.gpu_time = (f % 11 == 0) ? int64_t(ms(rng) / 2) * 1'000'000 : 2'000'000;
+    uint32_t idx = 0;
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 0, nullptr, 1, &sc, &idx, nullptr};
+    CHECK(present((VkQueue)&g_queue, &pi) == VK_SUCCESS);
+  }
+
+  const int64_t goal = kP * interval;
+  if (timing) {
+    CHECK(M.saw_times);
+    // Lo que importa: lo que se ve en pantalla. Ningun frame dura menos de N refrescos.
+    int64_t min_iv = INT64_MAX; int at_goal = 0;
+    for (size_t i = 1; i < M.shown.size(); i++) {
+      int64_t iv = M.shown[i] - M.shown[i - 1];
+      min_iv = std::min(min_iv, iv);
+      if (iv == goal) at_goal++;
+      CHECK(iv >= goal);
+    }
+    printf("OK display timing, N=%u: %zu frames, minimo en pantalla %.2f ms, %d%% exactos en la meta\n",
+           interval, M.shown.size(), min_iv / 1e6, int(100.0 * at_goal / (M.shown.size() - 1)));
+  } else {
+    CHECK(!M.saw_times);
+    // Sin rejilla: la capa suelta los frames con al menos N refrescos de separacion.
+    int64_t min_rel = INT64_MAX;
+    for (size_t i = 1; i < M.released.size(); i++) {
+      min_rel = std::min(min_rel, M.released[i] - M.released[i - 1]);
+      CHECK(M.released[i] - M.released[i - 1] >= goal);
+    }
+    printf("OK temporizador,    N=%u: %zu frames, separacion minima al soltar %.2f ms\n",
+           interval, M.released.size(), min_rel / 1e6);
+  }
+  ((PFN_vkDestroySwapchainKHR)gdpa(dev, "vkDestroySwapchainKHR"))(dev, sc, nullptr);
+  ((PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice"))(dev, nullptr);
+  ((PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance"))(inst, nullptr);
+}
+
+int main() {
+  for (uint32_t n = 1; n <= 4; n++) run(n, true);
+  for (uint32_t n = 1; n <= 4; n++) run(n, false);
+  printf("OK todo\n");
+  return 0;
+}

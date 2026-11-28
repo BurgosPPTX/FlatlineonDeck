@@ -1,0 +1,11 @@
+{
+  "name": "FlatlineonDeck",
+  "author": "FlatlineonDeck",
+  "flags": ["_root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["performance", "fps", "frametime"],
+    "description": "Frametime plano en modo juego: limita FPS en gamescope, sincroniza los Hz del panel y muestra la gráfica de frametime encima del juego.",
+    "image": ""
+  }
+}
