@@ -397,6 +397,19 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const VkPres
   }
   if (timing) read_feedback(sc);
 
+  // N=1 (p. ej. 90 FPS a 90 Hz): el minimo de 1 refresco por frame ya lo garantiza el
+  // compositor (no muestra dos frames en el mismo refresco). Retener aqui solo anadiria
+  // retraso: el margen de abajo empujaba frames que llegaban a tiempo al refresco
+  // siguiente y el juego caia a ritmo de 45 a ratos. Solo se mide.
+  if (g_interval == 1) {
+    if (!timing) return d->QueuePresentKHR(queue, info);
+    VkPresentTimeGOOGLE t{++sc->present_id, 0};  // 0 = lo antes posible
+    VkPresentTimesInfoGOOGLE times{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, info->pNext, 1, &t};
+    VkPresentInfoKHR copy = *info;
+    copy.pNext = &times;
+    return d->QueuePresentKHR(queue, &copy);
+  }
+
   // Refresco objetivo: no antes de next_min y no antes de "ahora + medio refresco"
   // (tiempo para que el frame llegue al compositor).
   int64_t now = g_now();

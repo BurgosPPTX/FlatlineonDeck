@@ -122,7 +122,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m_gdpa(VkDevice, const char* n) 
 
 // ------------------------------------------------------------------ test
 
-static void run(uint32_t interval, bool timing) {
+static void run(uint32_t interval, bool timing, int64_t fixed_work = 0) {
   M = Mock();
   M.offer_timing = timing;
   g_interval = interval;
@@ -166,16 +166,26 @@ static void run(uint32_t interval, bool timing) {
   for (int f = 0; f < frames; f++) {
     int64_t work = int64_t(ms(rng)) * 1'000'000;
     if (f % 37 == 0) work = 70'000'000;          // pico: frame muy tardio
+    if (fixed_work) work = fixed_work;             // juego que siempre llega a tiempo
     g_sim += work;                                 // el juego prepara el frame (CPU)
     // GPU: casi siempre rapida, a veces termina tarde (despues del refresco pedido)
     M.gpu_time = (f % 11 == 0) ? int64_t(ms(rng) / 2) * 1'000'000 : 2'000'000;
+    if (fixed_work) M.gpu_time = 1'000'000;
     uint32_t idx = 0;
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 0, nullptr, 1, &sc, &idx, nullptr};
     CHECK(present((VkQueue)&g_queue, &pi) == VK_SUCCESS);
   }
 
   const int64_t goal = kP * interval;
-  if (timing) {
+  if (fixed_work) {
+    // El juego llega siempre a tiempo: cada frame debe durar EXACTAMENTE la meta.
+    int bad = 0;
+    for (size_t i = 10; i < M.shown.size(); i++)
+      if (M.shown[i] - M.shown[i - 1] != goal) bad++;
+    printf("OK juego a tiempo (%.0f ms/frame), N=%u, %s: %d de %zu frames fuera de la meta\n",
+           fixed_work / 1e6, interval, timing ? "display timing" : "temporizador", bad, M.shown.size() - 10);
+    CHECK(bad == 0);
+  } else if (timing) {
     CHECK(M.saw_times);
     // Lo que importa: lo que se ve en pantalla. Ningun frame dura menos de N refrescos.
     int64_t min_iv = INT64_MAX; int at_goal = 0;
@@ -193,7 +203,9 @@ static void run(uint32_t interval, bool timing) {
     int64_t min_rel = INT64_MAX;
     for (size_t i = 1; i < M.released.size(); i++) {
       min_rel = std::min(min_rel, M.released[i] - M.released[i - 1]);
-      CHECK(M.released[i] - M.released[i - 1] >= goal);
+      // Con N=1 la capa no separa los frames: lo garantiza el FIFO del compositor (abajo).
+      if (interval > 1) CHECK(M.released[i] - M.released[i - 1] >= goal);
+      if (interval == 1) CHECK(M.shown[i] - M.shown[i - 1] >= goal);
     }
     printf("OK temporizador,    N=%u: %zu frames, separacion minima al soltar %.2f ms\n",
            interval, M.released.size(), min_rel / 1e6);
@@ -206,6 +218,10 @@ static void run(uint32_t interval, bool timing) {
 int main() {
   for (uint32_t n = 1; n <= 4; n++) run(n, true);
   for (uint32_t n = 1; n <= 4; n++) run(n, false);
+  // El caso de los 90 FPS: un juego que si llega a 90 no debe caer a ritmo de 45.
+  run(1, true, 8'000'000);
+  run(1, false, 8'000'000);
+  run(3, true, 20'000'000);
   printf("OK todo\n");
   return 0;
 }

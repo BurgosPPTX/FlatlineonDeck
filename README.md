@@ -22,7 +22,7 @@ FlatlineonDeck pide lo contrario. Si un frame llega tarde, se queda más tiempo 
 
 **La meta es siempre un divisor exacto de la frecuencia de la pantalla.** A 90 Hz, eso da 90, 45 y 30 FPS: cada frame ocupa 1, 2 o 3 refrescos enteros, y por eso puede durar exactamente lo mismo siempre. Una meta que no divide a los Hz (por ejemplo 40 FPS a 90 Hz, que serían 2,25 refrescos) obligaría a alternar frames de 2 y 3 refrescos, que es justo el tirón que se quiere evitar. Por eso el plugin solo ofrece divisores.
 
-Probado con **30, 45 y 90 FPS a 90 Hz**. Pendiente probar otras frecuencias: la LCD a 60 Hz (60 / 30 / 20 FPS) o la OLED a otros Hz.
+Probado con **30, 45 y 90 FPS a 90 Hz**. A **90 FPS** (1 refresco por frame) la capa no retiene nada: el mínimo de 11,11 ms ya lo garantiza gamescope, que no muestra dos frames en el mismo refresco, y retener solo añadiría retraso. Desde la v1.3.2 la capa solo mide a esa meta. Ten en cuenta que 90 FPS solo quedan planos si el juego aguanta 90 de verdad. Si no llega, los frames salen de 11, 22 o 33 ms según toque, y no hay limitador que lo arregle: para eso están 45 y 30. Pendiente probar otras frecuencias: la LCD a 60 Hz (60 / 30 / 20 FPS) o la OLED a otros Hz.
 
 ## Cómo funciona
 
