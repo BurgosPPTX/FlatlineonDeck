@@ -72,6 +72,8 @@ OVERLAY_MARKS = (OVERLAY_MARK, "# framelock-overlay")  # marcas de versiones ant
 DEFAULT_SETTINGS = {
     # Refrescos por frame (1 = 90 FPS, 2 = 45, 3 = 30 con la pantalla a 90 Hz).
     "interval": 3,
+    "hz": 0,          # frecuencia elegida (0 = la maxima de la pantalla)
+    "queue": False,   # modo cola de la capa (FLATLINE_QUEUE=1)
     "method": "dxvk",
     "mods": [],
     "custom_dlls": [],
@@ -83,9 +85,13 @@ DEFAULT_SETTINGS = {
 
 # product_name de /sys/class/dmi/id -> pantalla interna
 PANELS = {
-    "Jupiter": {"name": "LCD", "max_hz": 60},
-    "Galileo": {"name": "OLED", "max_hz": 90},
+    "Jupiter": {"name": "LCD", "min_hz": 40, "max_hz": 60},
+    "Galileo": {"name": "OLED", "min_hz": 45, "max_hz": 90},
 }
+
+# Modos de pantalla: frecuencia -> refrescos por frame ofrecidos (meta = Hz / N, siempre exacta).
+#   90 Hz: 90, 45, 30 FPS     80 Hz: 40, 20 FPS     60 Hz: 60, 30 FPS
+HZ_MODES = {90: (1, 2, 3), 80: (2, 4), 60: (1, 2)}
 
 OVERLAY_STYLES = {
     "minimal": ["fps", "frametime", "frame_timing=1", "cpu_stats=0", "gpu_stats=0"],
@@ -109,10 +115,16 @@ def detect_panel():
     return panel
 
 
+def hz_options(panel):
+    """Frecuencias de HZ_MODES que admite la pantalla (OLED: 90/80/60; LCD: 60)."""
+    lo, hi = panel.get("min_hz", 60), panel["max_hz"]
+    return [hz for hz in sorted(HZ_MODES, reverse=True) if lo <= hz <= hi] or [hi]
+
+
 def fps_options(refresh_hz):
-    """Las metas con ritmo exacto: refresco / N, con N entero y resultado entero."""
+    """Las metas de ese modo: refresco / N, con N entero y resultado entero."""
     options = []
-    for interval in (1, 2, 3):  # 90/45/30 a 90 Hz; 60/30/20 a 60 Hz
+    for interval in HZ_MODES.get(refresh_hz, (1, 2, 3)):
         if refresh_hz % interval == 0 and refresh_hz // interval >= MIN_FPS:
             options.append({"interval": interval, "fps": refresh_hz // interval})
     return options
@@ -333,8 +345,13 @@ class Plugin:
             json.dump(self.settings, f, indent=2)
         os.replace(tmp, SETTINGS_PATH)
 
+    def _hz(self):
+        options = hz_options(self.panel)
+        hz = self.settings.get("hz") or self.panel["max_hz"]
+        return hz if hz in options else options[0]
+
     def _valid_interval(self, interval):
-        allowed = [o["interval"] for o in fps_options(self.panel["max_hz"])]
+        allowed = [o["interval"] for o in fps_options(self._hz())]
         try:
             interval = int(interval)
         except (TypeError, ValueError):
@@ -342,12 +359,15 @@ class Plugin:
         return interval if interval in allowed else allowed[-1]
 
     def _target_fps(self):
-        return self.panel["max_hz"] // self._valid_interval(self.settings["interval"])
+        return self._hz() // self._valid_interval(self.settings["interval"])
 
     def _state(self):
         return {
             "panel": self.panel,
-            "options": fps_options(self.panel["max_hz"]),
+            "hz": self._hz(),
+            "hz_options": hz_options(self.panel),
+            "queue": bool(self.settings.get("queue")),
+            "options": fps_options(self._hz()),
             "interval": self._valid_interval(self.settings["interval"]),
             "method": self.settings["method"] if self.settings["method"] in METHODS else "dxvk",
             "layer": layer_status(),
@@ -486,6 +506,13 @@ class Plugin:
     async def save_config(self, config, command, game_name=None):
         """Guarda la meta y los mods, y deja el comando en ~/Downloads para copiarlo."""
         self._ensure_init()
+        try:
+            hz = int(config.get("hz") or 0)
+        except (TypeError, ValueError):
+            hz = 0
+        if hz in hz_options(self.panel):
+            self.settings["hz"] = hz
+        self.settings["queue"] = bool(config.get("queue", False))
         self.settings["interval"] = self._valid_interval(config.get("interval"))
         if config.get("method") in METHODS:
             self.settings["method"] = config["method"]
@@ -504,7 +531,7 @@ class Plugin:
         text = (
             "Comando de lanzamiento generado por FlatlineonDeck\n"
             f"Juego: {game_name or '-'}\n"
-            f"Meta: {self._target_fps()} FPS con la pantalla a {self.panel['max_hz']} Hz\n\n"
+            f"Meta: {self._target_fps()} FPS con la pantalla a {self._hz()} Hz\n\n"
             "Copia la linea de abajo en Steam > juego > Propiedades > General > Opciones de lanzamiento\n"
             "(sustituye lo que haya, ya incluye los mods que marcaste) y reinicia el juego.\n\n"
             f"{str(command)[:2000]}\n"

@@ -46,6 +46,7 @@ struct Mock {
   int64_t last_shown = 0;
   bool saw_times = false;
   int64_t gpu_time = 0;                                  // lo que tarda la GPU tras el present
+  int64_t gpu_free = 0;                                  // la GPU hace un frame detras de otro
   std::vector<std::pair<int64_t, VkPastPresentationTimingGOOGLE>> inflight;  // aun no mostrados
 } M;
 
@@ -98,7 +99,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL m_Present(VkQueue, const VkPresentInfoKHR*
     }
   M.released.push_back(g_sim);
   // Compositor: primer refresco >= llegada y >= deseado, y nunca dos frames en el mismo refresco (FIFO).
-  int64_t t = std::max(g_sim + kLatency + M.gpu_time, desired);
+  int64_t ready = std::max(g_sim, M.gpu_free) + M.gpu_time;  // GPU en serie, en paralelo a la CPU
+  M.gpu_free = ready;
+  int64_t t = std::max(ready + kLatency, desired);
   if (M.last_shown) t = std::max(t, M.last_shown + 1);
   int64_t shown = next_vblank(t);
   M.last_shown = shown;
@@ -122,7 +125,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m_gdpa(VkDevice, const char* n) 
 
 // ------------------------------------------------------------------ test
 
-static void run(uint32_t interval, bool timing, int64_t fixed_work = 0) {
+// latency: cuantos frames puede llevar el juego por delante de la pantalla (0 = sin limite).
+// Con dxgi.maxFrameLatency=1 el juego no empieza el frame k hasta que sale el k-1.
+static int g_bad_last = 0;
+static void run(uint32_t interval, bool timing, int64_t fixed_work = 0, int latency = 0, int64_t fixed_gpu = 0) {
   M = Mock();
   M.offer_timing = timing;
   g_interval = interval;
@@ -164,13 +170,15 @@ static void run(uint32_t interval, bool timing, int64_t fixed_work = 0) {
   std::uniform_int_distribution<int> ms(10, 45);
   const int frames = 600;
   for (int f = 0; f < frames; f++) {
+    if (latency && f >= latency && size_t(f - latency) < M.shown.size())
+      g_sim = std::max(g_sim, M.shown[f - latency]);  // espera a que salga el frame k-latency
     int64_t work = int64_t(ms(rng)) * 1'000'000;
     if (f % 37 == 0) work = 70'000'000;          // pico: frame muy tardio
     if (fixed_work) work = fixed_work;             // juego que siempre llega a tiempo
     g_sim += work;                                 // el juego prepara el frame (CPU)
     // GPU: casi siempre rapida, a veces termina tarde (despues del refresco pedido)
     M.gpu_time = (f % 11 == 0) ? int64_t(ms(rng) / 2) * 1'000'000 : 2'000'000;
-    if (fixed_work) M.gpu_time = 1'000'000;
+    if (fixed_work) M.gpu_time = fixed_gpu ? fixed_gpu : 1'000'000;
     uint32_t idx = 0;
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 0, nullptr, 1, &sc, &idx, nullptr};
     CHECK(present((VkQueue)&g_queue, &pi) == VK_SUCCESS);
@@ -182,6 +190,9 @@ static void run(uint32_t interval, bool timing, int64_t fixed_work = 0) {
     int bad = 0;
     for (size_t i = 10; i < M.shown.size(); i++)
       if (M.shown[i] - M.shown[i - 1] != goal) bad++;
+    g_bad_last = bad;
+    if (latency) { printf("   latencia %d, cola=%d, %.0f ms/frame, N=%u: %d de %zu frames fuera de la meta\n",
+                          latency, int(g_queue_mode), fixed_work / 1e6, interval, bad, M.shown.size() - 10); return; }
     printf("OK juego a tiempo (%.0f ms/frame), N=%u, %s: %d de %zu frames fuera de la meta\n",
            fixed_work / 1e6, interval, timing ? "display timing" : "temporizador", bad, M.shown.size() - 10);
     CHECK(bad == 0);
@@ -222,6 +233,13 @@ int main() {
   run(1, true, 8'000'000);
   run(1, false, 8'000'000);
   run(3, true, 20'000'000);
+  // El caso de RE4: 25 ms por frame (cabe de sobra en 33,33) pero con latencia 1.
+  printf("RE4 simulado (CPU 20 ms + GPU 25 ms por frame, meta 33,33 ms):\n");
+  g_queue_mode = false; run(3, true, 20'000'000, 1, 25'000'000); int bad_normal = g_bad_last;
+  g_queue_mode = true;  run(3, true, 20'000'000, 3, 25'000'000); int bad_queue = g_bad_last;
+  g_queue_mode = false;
+  CHECK(bad_queue == 0);
+  printf("OK modo cola: %d fuera de la meta (modo normal con latencia 1: %d)\n", bad_queue, bad_normal);
   printf("OK todo\n");
   return 0;
 }

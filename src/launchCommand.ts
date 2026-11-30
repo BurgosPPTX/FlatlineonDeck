@@ -12,6 +12,8 @@ export type Method = "dxvk" | "layer";
 
 export interface LaunchConfig {
   interval: number;   // refrescos por frame
+  hz: number;         // frecuencia de pantalla elegida (90, 80 o 60)
+  queue: boolean;     // modo cola de la capa
   method: Method;
   mods: string[];
   proton_log: boolean;
@@ -47,22 +49,32 @@ export const MOD_DLLS: { id: string; desc: string }[] = [
   { id: "d3dcompiler_47", desc: "ReShade y mods que compilan shaders" },
 ];
 
-// hz: frecuencia de la pantalla; la capa la usa por si gamescope tarda en informar del refresco.
-export function buildLaunchCommand(cfg: LaunchConfig, hz: number): string {
+// Modos de pantalla: Hz -> refrescos por frame ofrecidos (igual que HZ_MODES en main.py).
+export const HZ_MODES: Record<number, number[]> = { 90: [1, 2, 3], 80: [2, 4], 60: [1, 2] };
+
+export function fpsOptions(hz: number): { interval: number; fps: number }[] {
+  return (HZ_MODES[hz] ?? [1, 2, 3]).filter((n) => hz % n === 0).map((n) => ({ interval: n, fps: hz / n }));
+}
+
+export function buildLaunchCommand(cfg: LaunchConfig): string {
+  const hz = cfg.hz;
   const n = Math.max(1, Math.round(cfg.interval));
   // Con la capa, el ritmo lo pone ella: DXVK presenta cada frame una vez (intervalo 1)
   // para que su propio limitador no se sume al de la capa.
   const dxvkInterval = cfg.method === "layer" ? 1 : n;
   // dxgi.* = DirectX 10/11/12 (la DXGI de Proton es la de DXVK), d3d9.* = DirectX 9.
   // maxFrameLatency=1: un solo frame en cola, asi no se acumulan frames que luego salen en rafaga.
+  // Modo cola: el juego tiene que poder adelantar frames, asi que sin maxFrameLatency=1.
+  const queue = cfg.method === "layer" && cfg.queue;
   const dxvk = [
     `dxgi.syncInterval=${dxvkInterval}`,
-    "dxgi.maxFrameLatency=1",
+    ...(queue ? [] : ["dxgi.maxFrameLatency=1"]),
     `d3d9.presentInterval=${dxvkInterval}`,
-    "d3d9.maxFrameLatency=1",
+    ...(queue ? [] : ["d3d9.maxFrameLatency=1"]),
   ].join(";");
   const parts: string[] = [];
-  if (cfg.method === "layer") parts.push(`FLATLINE_LAYER=1 FLATLINE_INTERVAL=${n} FLATLINE_HZ=${hz}`);
+  if (cfg.method === "layer")
+    parts.push(`FLATLINE_LAYER=1 FLATLINE_INTERVAL=${n} FLATLINE_HZ=${hz}${queue ? " FLATLINE_QUEUE=1" : ""}`);
   parts.push(`DXVK_CONFIG="${dxvk}"`);
   // DXVK_HDR=0: la DXGI de DXVK (tambien la de DX12 en Proton) no ofrece HDR al juego.
   // Es lo mismo que pone la capa de gamescope cuando el HDR esta apagado.

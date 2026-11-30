@@ -26,6 +26,8 @@
 //   FLATLINE_INTERVAL=N       refrescos por frame (1-4, por defecto 3)
 //   FLATLINE_HZ=90            frecuencia de la pantalla (por defecto la de gamescope, o 90)
 //   FLATLINE_MODE=timer       fuerza el modo de respaldo (sin display timing)
+//   FLATLINE_QUEUE=1          modo cola: el juego prepara frames por adelantado y la capa
+//                             solo marca a que hora sale cada uno (mas margen, mas retraso)
 //   FLATLINE_DEBUG=1          mensajes [flatline] en stderr
 //   DISABLE_FLATLINE_LAYER=1  la desactiva aunque este instalada
 
@@ -80,6 +82,7 @@ void (*g_sleep_until)(int64_t) = real_sleep_until;
 uint32_t g_interval = 3;
 int64_t g_period_env = 0;  // ns, 0 = no indicado
 bool g_force_timer = false;
+bool g_queue_mode = false;      // modo cola: no frenar al juego, solo marcar la hora de cada frame
 bool g_debug = false;
 
 void load_config() {
@@ -95,6 +98,7 @@ void load_config() {
     if (hz >= 20 && hz <= 360) g_period_env = int64_t(1e9 / hz + 0.5);
   }
   if (const char* v = getenv("FLATLINE_MODE")) g_force_timer = !strcmp(v, "timer");
+  if (const char* v = getenv("FLATLINE_QUEUE")) g_queue_mode = v[0] == '1';
   if (const char* v = getenv("FLATLINE_DEBUG")) g_debug = v[0] == '1';
   if (g_debug)
     fprintf(stderr, "[flatline] capa v2 cargada: %u refrescos por frame\n", g_interval);
@@ -392,7 +396,8 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const VkPres
   // El juego ya usa display timing por su cuenta: no tocamos sus tiempos.
   const bool timing = d->timing && !chain_has(info->pNext, VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE);
   if (!sc->logged_mode) {
-    LOG("ritmo: %s", timing ? "rejilla de pantalla (display timing)" : "temporizador");
+    LOG("ritmo: %s%s", timing ? "rejilla de pantalla (display timing)" : "temporizador",
+        timing && g_queue_mode && g_interval > 1 ? ", modo cola" : "");
     sc->logged_mode = true;
   }
   if (timing) read_feedback(sc);
@@ -418,6 +423,27 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const VkPres
   if (timing && sc->anchor) {
     int64_t k = (base - sc->anchor + P - 1) / P;  // primer refresco de la rejilla >= base
     target = sc->anchor + k * P;
+  }
+
+  if (timing && g_queue_mode) {
+    // Modo cola: el juego no espera aqui; puede ir hasta N frames por delante (los
+    // que deje su latencia y la swapchain) y usar el tiempo completo de la meta.
+    // Cada frame en cola sale N refrescos despues del anterior, contando desde el
+    // ultimo que gamescope confirmo que se mostro.
+    if (sc->seen_id) {
+      int64_t floor = sc->seen_actual + int64_t(sc->present_id + 1 - sc->seen_id) * goal;
+      if (floor > target) {
+        int64_t k = sc->anchor ? (floor - sc->anchor + P - 1 - P / 4) / P : 0;
+        target = sc->anchor ? sc->anchor + k * P : floor;
+        if (target < floor - P / 4) target += P;
+      }
+    }
+    VkPresentTimeGOOGLE t{++sc->present_id, uint64_t(target - P / 2)};
+    VkPresentTimesInfoGOOGLE times{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, info->pNext, 1, &t};
+    VkPresentInfoKHR copy = *info;
+    copy.pNext = &times;
+    sc->next_min = target + goal - P / 4;
+    return d->QueuePresentKHR(queue, &copy);
   }
 
   if (timing) {

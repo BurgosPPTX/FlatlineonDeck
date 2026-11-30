@@ -14,6 +14,7 @@ import { useEffect, useState } from "react";
 import { FaWaveSquare } from "react-icons/fa";
 import {
   METHOD_HELP, METHOD_OPTIONS, MOD_DLLS, LaunchConfig, Method, buildLaunchCommand, copyText, parseDlls,
+  fpsOptions,
 } from "./launchCommand";
 
 interface Panel { name: string; max_hz: number; product: string }
@@ -21,6 +22,7 @@ interface FpsOption { interval: number; fps: number }
 interface Overlay { enabled: boolean; style: string; position: string; lows: boolean; warn: boolean }
 interface State {
   panel: Panel; options: FpsOption[]; interval: number; target_fps: number;
+  hz: number; hz_options: number[]; queue: boolean;
   mods: string[]; proton_log: boolean; method: Method; custom_dlls: string[]; disable_hdr: boolean;
   layer: { bundled: boolean; installed: boolean; up_to_date: boolean; path: string };
   overlay: Overlay; overlay_file: string | null; current_hz: number | null;
@@ -83,7 +85,7 @@ function Content() {
     Promise.race([getState(), timeout])
       .then((s) => {
         setState(s);
-        setConfig({ interval: s.interval, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls, disable_hdr: s.disable_hdr });
+        setConfig({ interval: s.interval, hz: s.hz, queue: s.queue, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls, disable_hdr: s.disable_hdr });
         setCustomText(s.custom_dlls.join(", "));
         setShowMods(s.mods.length > 0 || s.custom_dlls.length > 0);
       })
@@ -108,15 +110,22 @@ function Content() {
   }
 
   const panel = state.panel;
-  const command = buildLaunchCommand(config, panel.max_hz);
-  const chosen = state.options.find((o) => o.interval === config.interval) ?? state.options[state.options.length - 1];
-  const hzOk = state.current_hz === null || state.current_hz === panel.max_hz;
+  const command = buildLaunchCommand(config);
+  const options = fpsOptions(config.hz);
+  const chosen = options.find((o) => o.interval === config.interval) ?? options[options.length - 1];
+  const hzOk = state.current_hz === null || state.current_hz === config.hz;
+  // Al cambiar de Hz, quedarse con la meta mas parecida en FPS.
+  const chooseHz = (hz: number) => {
+    const opts = fpsOptions(hz);
+    const best = opts.reduce((a, b) => (Math.abs(b.fps - chosen.fps) < Math.abs(a.fps - chosen.fps) ? b : a));
+    update({ hz, interval: best.interval });
+  };
 
   const update = (patch: Partial<LaunchConfig>) => {
     const next = { ...config, ...patch };
     setConfig(next);
     // Se guarda al momento para que no se pierda al cerrar el panel.
-    saveConfig(next, buildLaunchCommand(next, panel.max_hz), currentGameName())
+    saveConfig(next, buildLaunchCommand(next), currentGameName())
       .then((r) => setState(r.state))
       .catch(() => {});
   };
@@ -160,21 +169,33 @@ function Content() {
       <PanelSection title="Ritmo">
         <PanelSectionRow>
           <Field
-            label={`Pantalla ${panel.name} · ${panel.max_hz} Hz`}
+            label={`Pantalla ${panel.name}`}
             description={
               state.current_hz === null
                 ? "No pude leer los Hz actuales."
                 : hzOk
                   ? `Ahora a ${state.current_hz} Hz ✓`
-                  : `⚠ Ahora está a ${state.current_hz} Hz. Pon ${panel.max_hz} Hz en Rendimiento (y quita el límite de FPS de Steam), o la meta no será la que eliges.`
+                  : `⚠ Ahora está a ${state.current_hz} Hz. Pon ${config.hz} Hz en Rendimiento (y quita el límite de FPS de Steam), o la meta no será la que eliges.`
             }
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem
+            label="Frecuencia de pantalla"
+            description="Ponla igual en Rendimiento. Cada frecuencia ofrece las metas que la dividen exacto."
+            rgOptions={state.hz_options.map((hz) => ({
+              data: hz,
+              label: `${hz} Hz (${fpsOptions(hz).map((o) => o.fps).sort((a, b) => b - a).join(" / ")} FPS)`,
+            }))}
+            selectedOption={config.hz}
+            onChange={(o) => chooseHz(o.data as number)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
           <DropdownItem
             label="Meta"
             description={`Cada frame se queda en pantalla al menos ${chosen.interval} refresco${chosen.interval > 1 ? "s" : ""}: el frametime nunca baja de ${(1000 / chosen.fps).toFixed(2)} ms.`}
-            rgOptions={state.options.map((o) => ({ data: o.interval, label: optionLabel(o) }))}
+            rgOptions={options.map((o) => ({ data: o.interval, label: optionLabel(o) }))}
             selectedOption={config.interval}
             onChange={(o) => update({ interval: o.data as number })}
           />
@@ -190,6 +211,14 @@ function Content() {
         </PanelSectionRow>
         {config.method === "layer" && (
           <>
+            <PanelSectionRow>
+              <ToggleField
+                label="Modo cola (más margen)"
+                description="El juego prepara frames por adelantado y la capa solo marca cuándo sale cada uno. Para juegos que con el modo normal llegan tarde aunque la GPU vaya sobrada (p. ej. RE4). Línea más plana; a cambio, algo más de retraso en los controles y, muy de vez en cuando, un frame corto."
+                checked={config.queue}
+                onChange={(v) => update({ queue: v })}
+              />
+            </PanelSectionRow>
             <PanelSectionRow>
               <Field
                 label="Capa Vulkan"
