@@ -74,6 +74,10 @@ DEFAULT_SETTINGS = {
     "interval": 3,
     "hz": 0,          # frecuencia elegida (0 = la maxima de la pantalla)
     "queue": False,   # modo cola de la capa (FLATLINE_QUEUE=1)
+    # Hilo de presentacion de la capa (FLATLINE_THREAD=1). Desde la v1.7 activa la regla de la
+    # linea App (nunca baja de la meta), asi que va activado por defecto.
+    "thread": True,
+    "settings_version": 2,
     "method": "dxvk",
     "mods": [],
     "custom_dlls": [],
@@ -332,6 +336,11 @@ class Plugin:
                         data[key].update(stored[key])
                     else:
                         data[key] = stored[key]
+            # v1.7: el hilo de presentacion pasa a estar activado (regla de la linea App).
+            if int(stored.get("settings_version", 1)) < 2:
+                data["thread"] = True
+                data["queue"] = False
+                data["settings_version"] = 2
         except FileNotFoundError:
             pass
         except Exception:
@@ -367,6 +376,7 @@ class Plugin:
             "hz": self._hz(),
             "hz_options": hz_options(self.panel),
             "queue": bool(self.settings.get("queue")),
+            "thread": bool(self.settings.get("thread")),
             "options": fps_options(self._hz()),
             "interval": self._valid_interval(self.settings["interval"]),
             "method": self.settings["method"] if self.settings["method"] in METHODS else "dxvk",
@@ -512,7 +522,8 @@ class Plugin:
             hz = 0
         if hz in hz_options(self.panel):
             self.settings["hz"] = hz
-        self.settings["queue"] = bool(config.get("queue", False))
+        self.settings["thread"] = bool(config.get("thread", False))
+        self.settings["queue"] = bool(config.get("queue", False)) and not self.settings["thread"]
         self.settings["interval"] = self._valid_interval(config.get("interval"))
         if config.get("method") in METHODS:
             self.settings["method"] = config["method"]

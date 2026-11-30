@@ -22,7 +22,7 @@ interface FpsOption { interval: number; fps: number }
 interface Overlay { enabled: boolean; style: string; position: string; lows: boolean; warn: boolean }
 interface State {
   panel: Panel; options: FpsOption[]; interval: number; target_fps: number;
-  hz: number; hz_options: number[]; queue: boolean;
+  hz: number; hz_options: number[]; queue: boolean; thread?: boolean;
   mods: string[]; proton_log: boolean; method: Method; custom_dlls: string[]; disable_hdr: boolean;
   layer: { bundled: boolean; installed: boolean; up_to_date: boolean; path: string };
   overlay: Overlay; overlay_file: string | null; current_hz: number | null;
@@ -85,7 +85,7 @@ function Content() {
     Promise.race([getState(), timeout])
       .then((s) => {
         setState(s);
-        setConfig({ interval: s.interval, hz: s.hz, queue: s.queue, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls, disable_hdr: s.disable_hdr });
+        setConfig({ interval: s.interval, hz: s.hz, queue: s.queue, thread: !!s.thread, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls, disable_hdr: s.disable_hdr });
         setCustomText(s.custom_dlls.join(", "));
         setShowMods(s.mods.length > 0 || s.custom_dlls.length > 0);
       })
@@ -216,7 +216,15 @@ function Content() {
                 label="Modo cola (más margen)"
                 description="El juego prepara frames por adelantado y la capa solo marca cuándo sale cada uno. Para juegos que con el modo normal llegan tarde aunque la GPU vaya sobrada (p. ej. RE4). Línea más plana; a cambio, algo más de retraso en los controles y, muy de vez en cuando, un frame corto."
                 checked={config.queue}
-                onChange={(v) => update({ queue: v })}
+                onChange={(v) => update({ queue: v, thread: v ? false : config.thread })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="Línea App ≥ meta (hilo de presentación)"
+                description="Recomendado. El juego entrega cada frame y sigue trabajando; un hilo de la capa espera a que la GPU lo termine y se lo entrega a gamescope a su hora. Así la línea App nunca baja de la meta (33,33 / 25 / 22,22 / 16,67 / 11,11 ms) y la CPU y la GPU trabajan en paralelo. Gasta un poco de CPU. Si un juego se cierra o se cuelga con esto, desactívalo. Sustituye al modo cola."
+                checked={!!config.thread}
+                onChange={(v) => update({ thread: v, queue: v ? false : config.queue })}
               />
             </PanelSectionRow>
             <PanelSectionRow>
