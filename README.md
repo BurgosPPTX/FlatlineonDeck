@@ -90,6 +90,7 @@ FLATLINE_LAYER=1 FLATLINE_INTERVAL=3 FLATLINE_HZ=90 DXVK_CONFIG="dxgi.syncInterv
 | `DXVK_CONFIG=...syncInterval=1...` | DXVK presenta cada frame una vez, para que su limitador no se sume al de la capa |
 | `maxFrameLatency=1` | Un solo frame en cola, para que no salgan en ráfaga |
 | `WINEDLLOVERRIDES=...=n,b` | Carga los DLLs de tus mods: primero el del mod, luego el de Wine |
+| `DXVK_HDR=0 PROTON_ENABLE_HDR=0` | Opción *Imagen → Desactivar HDR*: el juego no ve la pantalla como HDR y se queda en SDR. Solo en ese juego, y solo para DirectX en Proton |
 | `FLATLINE_DEBUG=1`, `PROTON_LOG=1` | Modo diagnóstico: mensajes `[flatline]` en `~/steam-<appid>.log` |
 | `FLATLINE_MODE=timer` | Fuerza el modo temporizador |
 | `DISABLE_FLATLINE_LAYER=1` | Desactiva la capa aunque esté instalada |

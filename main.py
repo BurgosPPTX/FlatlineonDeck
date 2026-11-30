@@ -75,6 +75,7 @@ DEFAULT_SETTINGS = {
     "method": "dxvk",
     "mods": [],
     "custom_dlls": [],
+    "disable_hdr": False,
     "proton_log": False,
     "overlay": {"enabled": False, "style": "minimal", "position": "top-left",
                 "lows": True, "warn": True},
@@ -353,6 +354,7 @@ class Plugin:
             "target_fps": self._target_fps(),
             "mods": self.settings["mods"],
             "custom_dlls": self.settings["custom_dlls"],
+            "disable_hdr": self.settings["disable_hdr"],
             "proton_log": self.settings["proton_log"],
             "overlay": self.settings["overlay"],
             "overlay_file": self.session.get("MANGOHUD_CONFIGFILE"),
@@ -496,6 +498,7 @@ class Plugin:
             if CUSTOM_DLL_RE.match(d) and d not in custom:
                 custom.append(d)
         self.settings["custom_dlls"] = custom[:16]
+        self.settings["disable_hdr"] = bool(config.get("disable_hdr", False))
         self.settings["proton_log"] = bool(config.get("proton_log", False))
         self._save_settings()
         text = (

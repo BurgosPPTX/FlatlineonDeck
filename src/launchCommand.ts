@@ -16,6 +16,7 @@ export interface LaunchConfig {
   mods: string[];
   proton_log: boolean;
   custom_dlls: string[];  // otros DLL escritos a mano (sin .dll)
+  disable_hdr: boolean;   // juego en SDR aunque la pantalla admita HDR
 }
 
 export const METHOD_OPTIONS: { data: Method; label: string }[] = [
@@ -63,6 +64,9 @@ export function buildLaunchCommand(cfg: LaunchConfig, hz: number): string {
   const parts: string[] = [];
   if (cfg.method === "layer") parts.push(`FLATLINE_LAYER=1 FLATLINE_INTERVAL=${n} FLATLINE_HZ=${hz}`);
   parts.push(`DXVK_CONFIG="${dxvk}"`);
+  // DXVK_HDR=0: la DXGI de DXVK (tambien la de DX12 en Proton) no ofrece HDR al juego.
+  // Es lo mismo que pone la capa de gamescope cuando el HDR esta apagado.
+  if (cfg.disable_hdr) parts.push("DXVK_HDR=0 PROTON_ENABLE_HDR=0");
   const mods = MOD_DLLS.map((m) => m.id).filter((id) => cfg.mods.includes(id));
   for (const d of cfg.custom_dlls ?? []) if (!mods.includes(d)) mods.push(d);
   if (mods.length) parts.push(`WINEDLLOVERRIDES="${mods.map((m) => `${m}=n,b`).join(";")}"`);

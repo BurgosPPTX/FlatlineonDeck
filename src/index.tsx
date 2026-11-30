@@ -21,7 +21,7 @@ interface FpsOption { interval: number; fps: number }
 interface Overlay { enabled: boolean; style: string; position: string; lows: boolean; warn: boolean }
 interface State {
   panel: Panel; options: FpsOption[]; interval: number; target_fps: number;
-  mods: string[]; proton_log: boolean; method: Method; custom_dlls: string[];
+  mods: string[]; proton_log: boolean; method: Method; custom_dlls: string[]; disable_hdr: boolean;
   layer: { bundled: boolean; installed: boolean; up_to_date: boolean; path: string };
   overlay: Overlay; overlay_file: string | null; current_hz: number | null;
 }
@@ -83,7 +83,7 @@ function Content() {
     Promise.race([getState(), timeout])
       .then((s) => {
         setState(s);
-        setConfig({ interval: s.interval, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls });
+        setConfig({ interval: s.interval, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls, disable_hdr: s.disable_hdr });
         setCustomText(s.custom_dlls.join(", "));
         setShowMods(s.mods.length > 0 || s.custom_dlls.length > 0);
       })
@@ -257,6 +257,17 @@ function Content() {
             />
           </PanelSectionRow>
         )}
+      </PanelSection>
+
+      <PanelSection title="Imagen">
+        <PanelSectionRow>
+          <ToggleField
+            label="Desactivar HDR"
+            description="Añade DXVK_HDR=0 al comando: el juego no ve la pantalla como HDR y se queda en SDR. Para juegos DirectX en Proton; no afecta a juegos Vulkan nativos. Solo cambia este juego, no el ajuste de HDR de Steam."
+            checked={config.disable_hdr}
+            onChange={(v) => update({ disable_hdr: v })}
+          />
+        </PanelSectionRow>
       </PanelSection>
 
       <PanelSection title="Comando de lanzamiento">
