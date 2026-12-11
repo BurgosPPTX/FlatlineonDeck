@@ -109,6 +109,7 @@ FLATLINE_LAYER=1 FLATLINE_INTERVAL=3 FLATLINE_HZ=90 DXVK_CONFIG="dxgi.syncInterv
 | `FLATLINE_DEBUG=1`, `PROTON_LOG=1` | Modo diagnóstico: mensajes `[flatline]` en `~/steam-<appid>.log` |
 | `FLATLINE_QUEUE=1` | Modo cola: el juego adelanta frames y la capa solo marca su hora. Con él, el comando no lleva `maxFrameLatency=1` |
 | `FLATLINE_LIVE=1` | Lectura en vivo: cada medio segundo la capa deja sus medidas (ms con 5 decimales) en `~/.cache/flatlineondeck/` para el panel y la gráfica. El plugin lo pone por defecto |
+| `MESA_LOADER_DRIVER_OVERRIDE=zink` | Solo en juegos nativos OpenGL: Mesa traduce el OpenGL del juego a Vulkan (Zink) para que la capa pueda marcar el ritmo |
 | `FLATLINE_THREAD=1` | Hilo de presentación (activado por defecto): el juego entrega el frame y sigue; un hilo de la capa espera a que la GPU lo termine y lo entrega a gamescope a su hora, sin que la línea App baje de la meta. Sustituye al modo cola |
 | `FLATLINE_APP=0` | Desactiva la regla de la línea App del hilo de presentación (sin puente de GPU) |
 | `FLATLINE_MODE=timer` | Fuerza el modo temporizador |
@@ -160,6 +161,31 @@ La capa se instala en `~/.local/share/flatlineondeck/` y su manifiesto en `~/.lo
 ### Método alternativo: VSync de DXVK
 
 Solo para juegos DirectX 9, 10 y 11, y solo si el juego va **en ventana o ventana sin bordes**. No necesita la capa; usa `dxgi.syncInterval=N` y `d3d9.presentInterval=N`.
+
+### Juegos nativos de Linux
+
+La capa es una capa Vulkan del sistema: se carga igual en un juego nativo que en uno de Windows con Proton. Lo que cambia es el comando, porque en un juego nativo no hay DXVK, ni DLLs de mods, ni `PROTON_LOG`, ni `DXVK_HDR`.
+
+Cómo activarlo:
+
+1. En Steam → juego → Propiedades → **Compatibilidad**, comprueba que **no** está forzado a usar Proton (si lo está, Steam ejecuta la versión de Windows).
+2. En el plugin, **Ritmo → Tipo de juego → Linux nativo**. El método pasa a ser la capa (es el único que existe aquí) y se ocultan las opciones de Windows (mods y HDR).
+3. Elige la frecuencia y la meta como siempre, instala o actualiza la capa, **Copiar comando** y pégalo en las opciones de lanzamiento del juego.
+
+El comando queda así (30 FPS a 90 Hz, con el hilo de presentación y la lectura en vivo):
+
+```
+FLATLINE_LAYER=1 FLATLINE_INTERVAL=3 FLATLINE_HZ=90 FLATLINE_THREAD=1 FLATLINE_LIVE=1 %command%
+```
+
+**Vulkan u OpenGL.** La capa solo ve juegos que presentan con Vulkan. Muchos juegos nativos usan OpenGL; para esos, activa **El juego usa OpenGL (Zink)**, que añade `MESA_LOADER_DRIVER_OVERRIDE=zink`: Mesa traduce el OpenGL del juego a Vulkan y lo presenta con una swapchain de Vulkan, que la capa sí ve. Es experimental: algún juego puede ir más lento o fallar con Zink; si pasa, quítalo.
+
+**Cómo saber si funciona.** Juega un momento y abre el panel: si la **Lectura en vivo** muestra números, la capa está marcando el ritmo en ese juego. Si no aparece nada con un juego nativo, lo más probable es que use OpenGL: activa la opción de Zink, vuelve a copiar el comando y prueba otra vez.
+
+**Límites.**
+- Solo juegos de **64 bits**: la capa es de 64 bits y un juego de 32 bits no puede cargarla (sigue funcionando, pero sin la capa). Pasa lo mismo con los juegos de Windows de 32 bits en Proton.
+- En juegos nativos, `FLATLINE_DEBUG=1` escribe en la salida de error del juego, que Steam no guarda en un archivo fácil de encontrar. Para comprobar la capa, usa la Lectura en vivo.
+- Probado solo en simulación; aún no en la Deck con un juego nativo.
 
 ## Gráfica en pantalla (opcional)
 
@@ -226,7 +252,8 @@ python -I tests/test_backend.py
 - Probado en una **Steam Deck OLED con SteamOS 3.9**, sobre todo con Uncharted 4 (Uncharted: Colección Legado de los Ladrones, DirectX 12).
 - Metas probadas: **30, 45 y 90 FPS con la pantalla a 90 Hz**. Pendiente probar otras frecuencias de pantalla.
 - La **v1.3.1** (cuenta desde el refresco real) pasa las pruebas simuladas, pero aún falta confirmarla en la Deck.
-- No probado en la Deck LCD ni con juegos Vulkan nativos.
+- No probado en la Deck LCD ni con juegos nativos de Linux (Vulkan ni OpenGL con Zink).
+- Solo juegos de 64 bits (la capa no carga en procesos de 32 bits).
 - El **hilo de presentación con la regla de la línea App** (v1.7) pasa las pruebas simuladas en tiempo real, pero aún no se ha probado en la Deck. Si un juego se cierra o se cuelga con él, desactívalo en el plugin.
 
 ## Licencia

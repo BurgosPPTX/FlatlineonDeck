@@ -14,6 +14,7 @@ import { useEffect, useState } from "react";
 import { FaWaveSquare } from "react-icons/fa";
 import {
   METHOD_HELP, METHOD_OPTIONS, MOD_DLLS, LaunchConfig, Method, buildLaunchCommand, copyText, parseDlls,
+  PLATFORM_OPTIONS, Platform,
   fpsOptions,
 } from "./launchCommand";
 
@@ -33,6 +34,7 @@ interface Live {
 interface State {
   panel: Panel; options: FpsOption[]; interval: number; target_fps: number;
   hz: number; hz_options: number[]; queue: boolean; thread?: boolean; live?: boolean;
+  platform?: Platform; opengl?: boolean;
   mods: string[]; proton_log: boolean; method: Method; custom_dlls: string[]; disable_hdr: boolean;
   layer: { bundled: boolean; installed: boolean; up_to_date: boolean; path: string };
   overlay: Overlay; overlay_file: string | null; current_hz: number | null;
@@ -106,7 +108,8 @@ function Content() {
     Promise.race([getState(), timeout])
       .then((s) => {
         setState(s);
-        setConfig({ interval: s.interval, hz: s.hz, queue: s.queue, thread: !!s.thread, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls, disable_hdr: s.disable_hdr, live: s.live ?? true });
+        setConfig({ interval: s.interval, hz: s.hz, queue: s.queue, thread: !!s.thread, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls, disable_hdr: s.disable_hdr, live: s.live ?? true,
+          platform: s.platform ?? "proton", opengl: !!s.opengl });
         setCustomText(s.custom_dlls.join(", "));
         setShowMods(s.mods.length > 0 || s.custom_dlls.length > 0);
       })
@@ -132,6 +135,7 @@ function Content() {
 
   const panel = state.panel;
   const command = buildLaunchCommand(config);
+  const native = config.platform === "native";
   const options = fpsOptions(config.hz);
   const chosen = options.find((o) => o.interval === config.interval) ?? options[options.length - 1];
   const hzOk = state.current_hz === null || state.current_hz === config.hz;
@@ -273,13 +277,39 @@ function Content() {
         </PanelSectionRow>
         <PanelSectionRow>
           <DropdownItem
-            label="Método"
-            description={METHOD_HELP[config.method]}
-            rgOptions={METHOD_OPTIONS}
-            selectedOption={config.method}
-            onChange={(o) => update({ method: o.data as Method })}
+            label="Tipo de juego"
+            description={native
+              ? "Juego nativo de Linux: el ritmo lo marca la capa (Vulkan). Comprueba en Propiedades → Compatibilidad que el juego no está forzado a usar Proton."
+              : "Juego de Windows con Proton."}
+            rgOptions={PLATFORM_OPTIONS}
+            selectedOption={native ? "native" : "proton"}
+            onChange={(o) => {
+              const p = o.data as Platform;
+              update(p === "native" ? { platform: p, method: "layer" } : { platform: p });
+            }}
           />
         </PanelSectionRow>
+        {native && (
+          <PanelSectionRow>
+            <ToggleField
+              label="El juego usa OpenGL (Zink)"
+              description="La capa solo ve juegos Vulkan. Con esto, Mesa traduce el OpenGL del juego a Vulkan (Zink, MESA_LOADER_DRIVER_OVERRIDE=zink) y la capa puede marcar el ritmo. Experimental: algún juego puede ir más lento o fallar; si pasa, desactívalo. Si no sabes qué usa el juego, déjalo apagado y mira si aparece la Lectura en vivo: si no aparece, prueba con esto."
+              checked={!!config.opengl}
+              onChange={(v) => update({ opengl: v })}
+            />
+          </PanelSectionRow>
+        )}
+        {!native && (
+          <PanelSectionRow>
+            <DropdownItem
+              label="Método"
+              description={METHOD_HELP[config.method]}
+              rgOptions={METHOD_OPTIONS}
+              selectedOption={config.method}
+              onChange={(o) => update({ method: o.data as Method })}
+            />
+          </PanelSectionRow>
+        )}
         {config.method === "layer" && (
           <>
             <PanelSectionRow>
@@ -321,6 +351,18 @@ function Content() {
         )}
       </PanelSection>
 
+      {native ? (
+      <PanelSection title="Diagnóstico">
+        <PanelSectionRow>
+          <ToggleField
+            label="Modo diagnóstico"
+            description="Añade FLATLINE_DEBUG=1: la capa escribe sus mensajes [flatline] en la salida de error del juego. Para comprobar que funciona es más fácil mirar la Lectura en vivo, arriba."
+            checked={config.proton_log}
+            onChange={(v) => update({ proton_log: v })}
+          />
+        </PanelSectionRow>
+      </PanelSection>
+      ) : (
       <PanelSection title="Mods">
         <PanelSectionRow>
           <ToggleField
@@ -366,7 +408,9 @@ function Content() {
           </PanelSectionRow>
         )}
       </PanelSection>
+      )}
 
+      {!native && (
       <PanelSection title="Imagen">
         <PanelSectionRow>
           <ToggleField
@@ -377,6 +421,7 @@ function Content() {
           />
         </PanelSectionRow>
       </PanelSection>
+      )}
 
       <PanelSection title="Comando de lanzamiento">
         <PanelSectionRow>
@@ -394,9 +439,13 @@ function Content() {
         <PanelSectionRow>
           <Field
             label="Funciona con"
-            description={config.method === "layer"
-              ? "Cualquier juego que presente con Vulkan: DirectX 9-12 en Proton y Vulkan nativo. No OpenGL."
-              : "Juegos DirectX 9, 10 y 11 en Proton (DXVK), en ventana o ventana sin bordes."}
+            description={native
+              ? (config.opengl
+                ? "Juego nativo de Linux con OpenGL, traducido a Vulkan con Zink (experimental). Solo juegos de 64 bits."
+                : "Juego nativo de Linux con Vulkan. Si el juego usa OpenGL, activa «El juego usa OpenGL (Zink)». Solo juegos de 64 bits.")
+              : config.method === "layer"
+                ? "Cualquier juego que presente con Vulkan: DirectX 9-12 en Proton y Vulkan nativo. Solo juegos de 64 bits."
+                : "Juegos DirectX 9, 10 y 11 en Proton (DXVK), en ventana o ventana sin bordes."}
           />
         </PanelSectionRow>
       </PanelSection>

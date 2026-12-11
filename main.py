@@ -58,6 +58,7 @@ SESSION_REFRESH_TICKS = 15  # re-buscar la config de mangoapp cada ~30 s
 
 MIN_FPS = 15
 METHODS = {"dxvk", "layer"}  # dxvk = VSync de DXVK; layer = capa Vulkan de FlatlineonDeck
+PLATFORMS = {"proton", "native"}  # juego de Windows con Proton / juego nativo de Linux
 
 # Capa Vulkan propia (layer/flatline_layer.cpp). Va dentro del plugin y se instala
 # en la carpeta del usuario como capa implicita: solo se activa con FLATLINE_LAYER=1.
@@ -84,6 +85,8 @@ DEFAULT_SETTINGS = {
     "thread": True,
     "settings_version": 2,
     "method": "dxvk",
+    "platform": "proton",  # proton o native (juego nativo de Linux: solo la capa)
+    "opengl": False,       # juego nativo OpenGL: Zink lo traduce a Vulkan para la capa
     "mods": [],
     "custom_dlls": [],
     "disable_hdr": False,
@@ -391,6 +394,8 @@ class Plugin:
             "options": fps_options(self._hz()),
             "interval": self._valid_interval(self.settings["interval"]),
             "method": self.settings["method"] if self.settings["method"] in METHODS else "dxvk",
+            "platform": self.settings["platform"] if self.settings.get("platform") in PLATFORMS else "proton",
+            "opengl": bool(self.settings.get("opengl")),
             "layer": layer_status(),
             "target_fps": self._target_fps(),
             "mods": self.settings["mods"],
@@ -594,6 +599,11 @@ class Plugin:
         self.settings["interval"] = self._valid_interval(config.get("interval"))
         if config.get("method") in METHODS:
             self.settings["method"] = config["method"]
+        if config.get("platform") in PLATFORMS:
+            self.settings["platform"] = config["platform"]
+        self.settings["opengl"] = bool(config.get("opengl", False))
+        if self.settings["platform"] == "native":
+            self.settings["method"] = "layer"  # en juegos nativos solo existe la capa
         self.settings["mods"] = [m for m in config.get("mods", []) if m in MOD_DLLS]
         custom = []
         for d in config.get("custom_dlls", []) or []:

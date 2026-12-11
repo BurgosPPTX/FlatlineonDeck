@@ -78,6 +78,15 @@ async def run():
     r = (await p.save_config({"hz": 75, "interval": 2}, "x"))["state"]
     check(r["hz"] == 80, r)  # 75 Hz no se ofrece: se queda la anterior
 
+    # Tipo de juego: nativo de Linux fuerza la capa; OpenGL (Zink) se guarda; valores raros se ignoran
+    check(st["platform"] == "proton" and st["opengl"] is False, st)
+    r = (await p.save_config({"interval": 3, "hz": 90, "method": "dxvk", "platform": "native", "opengl": True}, "x"))["state"]
+    check(r["platform"] == "native" and r["method"] == "layer" and r["opengl"] is True, r)
+    r = (await p.save_config({"interval": 3, "hz": 90, "platform": "mac"}, "x"))["state"]
+    check(r["platform"] == "native" and r["opengl"] is False, r)
+    r = (await p.save_config({"interval": 3, "hz": 90, "method": "dxvk", "platform": "proton"}, "x"))["state"]
+    check(r["platform"] == "proton" and r["method"] == "dxvk", r)
+
     # Lectura en vivo: el comando la activa por defecto y se puede quitar
     check(st["live"] is True, st)
     r = (await p.save_config({"interval": 3, "hz": 90, "live": False}, "x"))["state"]

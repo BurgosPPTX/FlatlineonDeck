@@ -10,6 +10,15 @@
 // layer = capa Vulkan de FlatlineonDeck: cualquier juego Vulkan (DX11, DX12, nativos).
 export type Method = "dxvk" | "layer";
 
+// proton = juego de Windows con Proton; native = juego nativo de Linux. En los nativos solo
+// sirve la capa (no hay DXVK, ni DLLs de mods, ni PROTON_LOG, ni DXVK_HDR).
+export type Platform = "proton" | "native";
+
+export const PLATFORM_OPTIONS: { data: Platform; label: string }[] = [
+  { data: "proton", label: "Windows (Proton)" },
+  { data: "native", label: "Linux nativo" },
+];
+
 export interface LaunchConfig {
   interval: number;   // refrescos por frame
   hz: number;         // frecuencia de pantalla elegida (90, 80 o 60)
@@ -21,6 +30,8 @@ export interface LaunchConfig {
   custom_dlls: string[];  // otros DLL escritos a mano (sin .dll)
   disable_hdr: boolean;   // juego en SDR aunque la pantalla admita HDR
   live?: boolean;         // lectura en vivo de la capa (FLATLINE_LIVE=1)
+  platform?: Platform;    // tipo de juego (por defecto proton)
+  opengl?: boolean;       // juego nativo OpenGL: traducirlo a Vulkan con Zink para que lo vea la capa
 }
 
 export const METHOD_OPTIONS: { data: Method; label: string }[] = [
@@ -61,6 +72,7 @@ export function fpsOptions(hz: number): { interval: number; fps: number }[] {
 export function buildLaunchCommand(cfg: LaunchConfig): string {
   const hz = cfg.hz;
   const n = Math.max(1, Math.round(cfg.interval));
+  if (cfg.platform === "native") return buildNativeCommand(cfg, n, hz);
   // Con la capa, el ritmo lo pone ella: DXVK presenta cada frame una vez (intervalo 1)
   // para que su propio limitador no se sume al de la capa.
   const dxvkInterval = cfg.method === "layer" ? 1 : n;
@@ -92,6 +104,23 @@ export function buildLaunchCommand(cfg: LaunchConfig): string {
   if (mods.length) parts.push(`WINEDLLOVERRIDES="${mods.map((m) => `${m}=n,b`).join(";")}"`);
   // Modo diagnostico: log de Proton y, con la capa, sus mensajes [flatline] dentro del log.
   if (cfg.proton_log) parts.push(cfg.method === "layer" ? "FLATLINE_DEBUG=1 PROTON_LOG=1" : "PROTON_LOG=1");
+  parts.push("%command%");
+  return parts.join(" ");
+}
+
+// Juego nativo de Linux: solo la capa. Si el juego usa OpenGL, Zink (Mesa) lo traduce a
+// Vulkan y presenta con una swapchain de Vulkan, que es lo que la capa sabe ritmar.
+function buildNativeCommand(cfg: LaunchConfig, n: number, hz: number): string {
+  const thread = !!cfg.thread;
+  const queue = cfg.queue && !thread;
+  const parts = [
+    `FLATLINE_LAYER=1 FLATLINE_INTERVAL=${n} FLATLINE_HZ=${hz}` +
+      (queue ? " FLATLINE_QUEUE=1" : "") +
+      (thread ? " FLATLINE_THREAD=1" : "") +
+      (cfg.live ? " FLATLINE_LIVE=1" : ""),
+  ];
+  if (cfg.opengl) parts.push("MESA_LOADER_DRIVER_OVERRIDE=zink");
+  if (cfg.proton_log) parts.push("FLATLINE_DEBUG=1");  // modo diagnostico (aqui no hay PROTON_LOG)
   parts.push("%command%");
   return parts.join(" ");
 }
