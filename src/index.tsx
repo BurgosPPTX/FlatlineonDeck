@@ -10,7 +10,7 @@ import {
   staticClasses,
 } from "@decky/ui";
 import { callable, definePlugin, toaster } from "@decky/api";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { FaWaveSquare } from "react-icons/fa";
 import {
   METHOD_HELP, METHOD_OPTIONS, MOD_DLLS, LaunchConfig, Method, buildLaunchCommand, copyText, parseDlls,
@@ -102,7 +102,6 @@ function Content() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [live, setLive] = useState<Live>({ active: false });
   const [flatpak, setFlatpak] = useState<FlatpakList | null>(null);
-  const [flatpakId, setFlatpakId] = useState<string>("");
   const [flatpakBusy, setFlatpakBusy] = useState(false);
   // Lectura en vivo: se pide cada segundo mientras el panel esta abierto.
   useEffect(() => {
@@ -409,44 +408,32 @@ function Content() {
           </PanelSectionRow>
         ) : (
           <>
-            <PanelSectionRow>
-              <DropdownItem
-                label="App"
-                rgOptions={flatpak.apps.map((a) => ({
-                  data: a.id,
-                  label: `${a.name}${a.prepared ? (a.up_to_date ? " ✓" : " (actualizar)") : ""}`,
-                }))}
-                selectedOption={flatpakId || flatpak.apps[0].id}
-                onChange={(o) => setFlatpakId(o.data as string)}
-              />
-            </PanelSectionRow>
-            {(() => {
-              const app = flatpak.apps.find((a) => a.id === (flatpakId || flatpak.apps[0].id))!;
-              return (
-                <>
+            {/* Sin menu desplegable: en la Deck se cerraba el panel al elegir. Un bloque por app. */}
+            {flatpak.apps.map((app) => (
+              <Fragment key={app.id}>
+                <PanelSectionRow>
+                  <Field
+                    label={`${app.name}${app.prepared ? (app.up_to_date ? " ✓" : " (capa vieja)") : ""}`}
+                    description={app.id}
+                  />
+                </PanelSectionRow>
+                <PanelSectionRow>
+                  <ButtonItem layout="below" disabled={flatpakBusy} onClick={() => flatpakAction(app.id, true)}>
+                    {app.prepared ? "Aplicar de nuevo" : "Aplicar a esta app"}
+                  </ButtonItem>
+                </PanelSectionRow>
+                {app.prepared && (
                   <PanelSectionRow>
-                    <Field
-                      label={app.id}
-                      description={app.prepared
-                        ? `Preparada${app.up_to_date ? "" : ", pero con una capa vieja: pulsa Aplicar"}. Variables: ${nativeEnv(config).join(" ")}`
-                        : `Sin preparar. Al aplicar se guardan: ${nativeEnv(config).join(" ")}`}
-                    />
-                  </PanelSectionRow>
-                  <PanelSectionRow>
-                    <ButtonItem layout="below" disabled={flatpakBusy} onClick={() => flatpakAction(app.id, true)}>
-                      {app.prepared ? "Aplicar de nuevo (meta y ajustes actuales)" : "Aplicar a esta app"}
+                    <ButtonItem layout="below" disabled={flatpakBusy} onClick={() => flatpakAction(app.id, false)}>
+                      Quitar de esta app
                     </ButtonItem>
                   </PanelSectionRow>
-                  {app.prepared && (
-                    <PanelSectionRow>
-                      <ButtonItem layout="below" disabled={flatpakBusy} onClick={() => flatpakAction(app.id, false)}>
-                        Quitar de esta app
-                      </ButtonItem>
-                    </PanelSectionRow>
-                  )}
-                </>
-              );
-            })()}
+                )}
+              </Fragment>
+            ))}
+            <PanelSectionRow>
+              <Field label="Variables que se guardan" description={nativeEnv(config).join(" ")} />
+            </PanelSectionRow>
           </>
         )}
       </PanelSection>
