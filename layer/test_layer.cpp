@@ -57,6 +57,7 @@ struct Mock {
   std::vector<int64_t> app;                              // linea App de gamescope: frame LISTO
 } M;
 static bool g_mailbox = false;
+static int64_t g_last_period = 0;  // periodo de pantalla que midio la capa (calibrado)
 
 static int64_t next_vblank(int64_t t) {
   int64_t k = (t - kPhase + kP - 1) / kP;
@@ -301,6 +302,7 @@ static void run(uint32_t interval, bool timing, int64_t fixed_work = 0, int late
     printf("OK temporizador,    N=%u: %zu frames, separacion minima al soltar %.2f ms\n",
            interval, M.released.size(), min_rel / 1e6);
   }
+  if (Swapchain* s = swapchain_of(sc)) g_last_period = s->period;
   ((PFN_vkDestroySwapchainKHR)gdpa(dev, "vkDestroySwapchainKHR"))(dev, sc, nullptr);
   ((PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice"))(dev, nullptr);
   ((PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance"))(inst, nullptr);
@@ -335,6 +337,24 @@ int main() {
   }
   g_mailbox = false;
   kP = 11'111'111;
+
+  // Pantalla real algo por debajo de 90 Hz (periodo 11,1115 ms = 89,99676 Hz) con el comando
+  // diciendo FLATLINE_HZ=90 (11,111111 ms). La capa debe medir el periodo real al
+  // nanosegundo y, en pantalla, cada frame debe durar exactamente N refrescos REALES.
+  printf("Pantalla a 89,99676 Hz con FLATLINE_HZ=90 (periodo medido por la capa):\n");
+  const int64_t real_P = 11'111'500;
+  for (uint32_t n : {3u, 2u, 1u}) {
+    kP = real_P;
+    g_period_env = 11'111'111;
+    g_last_period = 0;
+    run(n, true, n == 1 ? 8'000'000 : 20'000'000);
+    const int64_t err = g_last_period > real_P ? g_last_period - real_P : real_P - g_last_period;
+    printf("   N=%u: periodo medido %.6f ms, real %.6f ms (error %lld ns); meta real %.5f ms\n", n,
+           g_last_period / 1e6, real_P / 1e6, (long long)err, n * real_P / 1e6);
+    CHECK(err <= 5);
+  }
+  kP = 11'111'111;
+  g_period_env = 0;
 
   printf("OK todo\n");
   return 0;

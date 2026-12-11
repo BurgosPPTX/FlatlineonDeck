@@ -121,14 +121,23 @@ Con el modo diagnóstico activado, juega un rato, cierra el juego y ejecuta en K
 grep -h flatline ~/steam-*.log | tail -20
 ```
 
-Debería aparecer `display timing de gamescope: si`, `ritmo: rejilla de pantalla` y líneas como esta:
+Debería aparecer `display timing de gamescope: si`, `ritmo: rejilla de pantalla` y líneas como estas (cada una resume ~450 frames):
 
 ```
-pantalla: 150 frames, minimo 33.33 ms, maximo 44.44 ms, por debajo de la meta: 0, llegaron tarde (GPU/CPU): 3
+pantalla: 450 frames, minimo 33.33333 ms, maximo 44.44444 ms, meta 33.33333 ms, por debajo de la meta: 0, llegaron tarde (GPU/CPU): 3, refresco real 11.11111 ms (90.000 Hz)
+linea App (entregas de la capa): 451 frames, minimo 33.33210 ms, maximo 44.45012 ms, meta 33.33333 ms, mas de 0,001 ms por debajo: 2
 ```
 
 - **"por debajo de la meta"** debería ser siempre 0.
+- **"refresco real"** es el periodo de la pantalla medido por la capa (ver *Precisión*, abajo). La meta son N veces ese periodo.
+- **"linea App"** sale solo con el hilo de presentación: son los intervalos entre las entregas de la capa a gamescope, que es lo que marca la línea App del overlay.
 - **"llegaron tarde"** son frames que el juego no terminó a tiempo. Salen por encima de la meta, y es falta de margen de hardware, no de la capa. Ayuda fijar la GPU en Rendimiento → *Control manual de frecuencia de GPU* → 1600 MHz, o bajar algún ajuste gráfico.
+
+### Precisión: qué es exacto y qué no
+
+- **La meta se calcula en nanosegundos.** 30 FPS a 90 Hz son 3 refrescos de 11.111.111 ns: 33,33333 ms. Los "33,3" o "33,33" que se ven en algunos sitios son solo redondeos al mostrarlo; el plugin, la gráfica y el log usan 5 decimales.
+- **En pantalla, el tiempo de cada frame es exacto.** Cada frame dura N refrescos enteros, y el refresco lo marca el reloj del propio panel, no un temporizador. La capa mide ese periodo real con los instantes que informa gamescope (con al menos 2 s de muestras, el error queda en nanosegundos). Si el panel va a 89,99676 Hz en vez de 90,00000, la meta real es 33,33450 ms, y la capa la sigue. Si usara 33,33333 a la fuerza, se iría desfasando y cada pocos segundos perdería un refresco (un tirón).
+- **La línea App no puede ser exacta a 5 decimales.** Gamescope la anota cuando recibe cada frame ya terminado, y ese instante depende de cuándo el sistema operativo despierta a cada programa. Eso varía unos microsegundos de un frame a otro (cuarto o quinto decimal). Ningún limitador puede eliminar esa variación, tampoco RivaTuner en Windows: si su lectura parece perfecta es porque la muestra con menos decimales. El overlay de Steam la muestra con 1 decimal. La capa admite hasta 0,02 ms por debajo en sus propias entregas para no ir acumulando retraso respecto a la pantalla; apretar más ese margen haría que, cada cierto tiempo, se perdiera un refresco en pantalla, que es justo lo que importa.
 
 La capa se instala en `~/.local/share/flatlineondeck/` y su manifiesto en `~/.local/share/vulkan/implicit_layer.d/flatlineondeck.json`. Para quitarla, pulsa **Desinstalar capa** en el plugin o borra esos dos archivos.
 
@@ -142,7 +151,7 @@ El plugin puede reescribir la configuración de `mangoapp`, el overlay de rendim
 
 - **Estilo** mínimo o completo, y **posición**.
 - **0.1% y 0.01% low** (`fps_metrics`).
-- **Aviso de meta:** muestra `Meta 33.33 ms` y colorea los FPS: verde en la meta, naranja si no llega, rojo si va más rápido.
+- **Aviso de meta:** muestra `Meta 33.33333 ms` y colorea los FPS: verde en la meta, naranja si no llega, rojo si va más rápido.
 
 Al apagarla se restaura lo que tenía Steam.
 
@@ -175,6 +184,8 @@ La librería solo depende de la glibc del sistema y solo exporta `vkNegotiateLoa
 
 `layer/test_layer.cpp` compila la capa junto a un driver Vulkan y un compositor simulados. La rejilla es de 90 Hz, el juego tarda entre 10 y 70 ms por frame y la GPU a veces termina después del refresco pedido. La prueba comprueba que **ningún frame mostrado baja de N refrescos**, para N = 1-4 y en los dos modos.
 
+Incluye además una pantalla que no va a 90,000 Hz justos (89,99676 Hz) con `FLATLINE_HZ=90`: la capa debe medir el periodo real con error de 5 ns como mucho y, en pantalla, cada frame debe durar exactamente N refrescos reales.
+
 ```bash
 zig c++ -std=c++17 -I layer/third_party/extract/Vulkan-Headers-main/include layer/test_layer.cpp -o test_layer && ./test_layer
 ```
@@ -183,6 +194,14 @@ zig c++ -std=c++17 -I layer/third_party/extract/Vulkan-Headers-main/include laye
 
 ```bash
 zig c++ -std=c++17 -O1 -I layer/third_party/extract/Vulkan-Headers-main/include layer/test_thread.cpp -o test_thread -lwinmm && ./test_thread
+```
+
+### Pruebas del plugin
+
+`tests/test_backend.py` prueba `main.py` con un módulo `decky` falso: frecuencias y metas, el archivo del comando, la gráfica (con la meta a 5 decimales y la vuelta a la configuración de Steam) y la instalación de la capa.
+
+```bash
+python -I tests/test_backend.py
 ```
 
 ## Estado

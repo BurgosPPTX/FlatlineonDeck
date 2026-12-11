@@ -415,7 +415,7 @@ class Plugin:
         target = self._target_fps()
         if ov.get("warn", True):
             lo, hi = warn_thresholds(target)
-            lines.append(f"custom_text=Meta {1000.0 / target:.2f} ms")
+            lines.append(f"custom_text=Meta {1000.0 / target:.5f} ms")
             lines += ["fps_color_change", f"fps_value={lo},{hi}",
                       f"fps_color={WARN_COLORS['slow']},{WARN_COLORS['ok']},{WARN_COLORS['fast']}"]
         lines += OVERLAY_STYLES.get(ov["style"], OVERLAY_STYLES["minimal"])
@@ -542,7 +542,7 @@ class Plugin:
         text = (
             "Comando de lanzamiento generado por FlatlineonDeck\n"
             f"Juego: {game_name or '-'}\n"
-            f"Meta: {self._target_fps()} FPS con la pantalla a {self._hz()} Hz\n\n"
+            f"Meta: {self._target_fps()} FPS ({1000.0 / self._target_fps():.5f} ms) con la pantalla a {self._hz()} Hz\n\n"
             "Copia la linea de abajo en Steam > juego > Propiedades > General > Opciones de lanzamiento\n"
             "(sustituye lo que haya, ya incluye los mods que marcaste) y reinicia el juego.\n\n"
             f"{str(command)[:2000]}\n"

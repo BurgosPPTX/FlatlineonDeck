@@ -205,6 +205,11 @@ struct Swapchain {
   int64_t last_actual = 0;
   uint32_t n = 0, below = 0, late = 0;
   int64_t min_iv = INT64_MAX, max_iv = 0;
+  // estadisticas de las entregas a gamescope: con el puente de GPU, es lo que marca la
+  // linea App del overlay (mas el error del propio gamescope al anotarlo)
+  int64_t app_last = 0;
+  int64_t app_min = INT64_MAX, app_max = 0;
+  uint32_t app_n = 0, app_below = 0;
   bool logged_mode = false;
   // Hilo de presentacion (FLATLINE_THREAD=1): como mucho un frame en espera.
   std::mutex sclock;            // la swapchain no se usa desde dos hilos a la vez (present/acquire)
@@ -436,7 +441,7 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(VkDevice device,
     if (d->GetRefreshCycleDurationGOOGLE(device, *out, &rc) == VK_SUCCESS && rc.refreshDuration > 2'000'000)
       sc->period = int64_t(rc.refreshDuration);
   }
-  LOG("swapchain %ux%u, refresco %.3f ms, meta %.3f ms", ci.imageExtent.width, ci.imageExtent.height,
+  LOG("swapchain %ux%u, refresco %.5f ms, meta %.5f ms", ci.imageExtent.width, ci.imageExtent.height,
       sc->period / 1e6, sc->period * g_interval / 1e6);
   if (g_thread) sc->th = std::thread(present_thread, sc);
   std::lock_guard<std::mutex> l(g_lock);
@@ -523,11 +528,22 @@ void read_feedback(Swapchain* sc) {
     sc->last_actual = actual;
   }
   if (g_debug && sc->n >= kStatsEvery) {
-    LOG("pantalla: %u frames, minimo %.2f ms, maximo %.2f ms, por debajo de la meta: %u, "
-        "llegaron tarde (GPU/CPU): %u", sc->n, sc->min_iv / 1e6, sc->max_iv / 1e6, sc->below, sc->late);
+    // 5 decimales: la meta es N refrescos del periodo REAL de la pantalla, medido en
+    // nanosegundos (calibrate_period), no el nominal de FLATLINE_HZ.
+    LOG("pantalla: %u frames, minimo %.5f ms, maximo %.5f ms, meta %.5f ms, por debajo de la meta: %u, "
+        "llegaron tarde (GPU/CPU): %u, refresco real %.5f ms (%.3f Hz)", sc->n, sc->min_iv / 1e6,
+        sc->max_iv / 1e6, goal / 1e6, sc->below, sc->late, sc->period / 1e6, 1e9 / double(sc->period));
     sc->n = sc->below = sc->late = 0;
     sc->min_iv = INT64_MAX;
     sc->max_iv = 0;
+    if (d->bridge && sc->app_n) {
+      LOG("linea App (entregas de la capa): %u frames, minimo %.5f ms, maximo %.5f ms, meta %.5f ms, "
+          "mas de 0,001 ms por debajo: %u", sc->app_n, sc->app_min / 1e6, sc->app_max / 1e6, goal / 1e6,
+          sc->app_below);
+    }
+    sc->app_n = sc->app_below = 0;
+    sc->app_min = INT64_MAX;
+    sc->app_max = 0;
   }
 }
 
@@ -567,6 +583,14 @@ int64_t app_floor(const Swapchain* sc) {
 void app_mark(Swapchain* sc, int64_t planned) {
   const int64_t now = g_now();
   sc->app_prev = now - planned > kLateNs ? now : planned;
+  if (sc->app_last && now > sc->app_last) {
+    const int64_t iv = now - sc->app_last;
+    if (iv < sc->app_min) sc->app_min = iv;
+    if (iv > sc->app_max) sc->app_max = iv;
+    if (iv < app_goal(sc) - 1'000) sc->app_below++;  // mas de 0,001 ms por debajo
+    sc->app_n++;
+  }
+  sc->app_last = now;
 }
 
 // Envia el puente de GPU del frame de la imagen "image". Devuelve el semaforo que debe

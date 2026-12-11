@@ -46,14 +46,14 @@ function toast(body: string) {
 }
 
 function optionLabel(o: FpsOption): string {
-  const ms = (1000 / o.fps).toFixed(2);
+  const ms = (1000 / o.fps).toFixed(5);
   return `${o.fps} FPS · ${ms} ms · ${o.interval} refresco${o.interval > 1 ? "s" : ""}`;
 }
 
 // Igual que warn_thresholds() en main.py: 5 % de margen, mínimo 1 FPS.
 function warnText(fps: number): string {
   const m = Math.max(1, Math.round(fps * 0.05));
-  return `Meta ${(1000 / fps).toFixed(2)} ms. FPS en verde en la meta, naranja por debajo de ${fps - m} ` +
+  return `Meta ${(1000 / fps).toFixed(5)} ms. FPS en verde en la meta, naranja por debajo de ${fps - m} ` +
     `(frames que tardan más), rojo por encima de ${fps + m} (el VSync no está actuando).`;
 }
 
@@ -194,7 +194,7 @@ function Content() {
         <PanelSectionRow>
           <DropdownItem
             label="Meta"
-            description={`Cada frame se queda en pantalla al menos ${chosen.interval} refresco${chosen.interval > 1 ? "s" : ""}: el frametime nunca baja de ${(1000 / chosen.fps).toFixed(2)} ms.`}
+            description={`Cada frame se queda en pantalla al menos ${chosen.interval} refresco${chosen.interval > 1 ? "s" : ""}: el frametime nunca baja de ${(1000 / chosen.fps).toFixed(5)} ms.`}
             rgOptions={options.map((o) => ({ data: o.interval, label: optionLabel(o) }))}
             selectedOption={config.interval}
             onChange={(o) => update({ interval: o.data as number })}
