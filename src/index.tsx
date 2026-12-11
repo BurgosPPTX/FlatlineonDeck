@@ -19,10 +19,20 @@ import {
 
 interface Panel { name: string; max_hz: number; product: string }
 interface FpsOption { interval: number; fps: number }
-interface Overlay { enabled: boolean; style: string; position: string; lows: boolean; warn: boolean }
+interface Overlay {
+  enabled: boolean; style: string; position: string; lows: boolean; warn: boolean;
+  live_text?: boolean; dynamic?: boolean;
+}
+// Lectura en vivo de la capa (get_live): tiempos en nanosegundos.
+interface Live {
+  active: boolean; age?: number; n?: number; period_ns?: number; goal_ns?: number; hz?: number;
+  fps?: number; frames?: number; disp_last_ns?: number; disp_min_ns?: number; disp_max_ns?: number;
+  below?: number; late?: number; thread?: boolean; queue?: boolean; app?: boolean;
+  app_last_ns?: number; app_min_ns?: number; app_max_ns?: number; app_below?: number;
+}
 interface State {
   panel: Panel; options: FpsOption[]; interval: number; target_fps: number;
-  hz: number; hz_options: number[]; queue: boolean; thread?: boolean;
+  hz: number; hz_options: number[]; queue: boolean; thread?: boolean; live?: boolean;
   mods: string[]; proton_log: boolean; method: Method; custom_dlls: string[]; disable_hdr: boolean;
   layer: { bundled: boolean; installed: boolean; up_to_date: boolean; path: string };
   overlay: Overlay; overlay_file: string | null; current_hz: number | null;
@@ -31,6 +41,9 @@ interface State {
 const getState = callable<[], State>("get_state");
 const saveConfig = callable<[LaunchConfig, string, string | null], { path: string; state: State }>("save_config");
 const setOverlay = callable<[Overlay], State>("set_overlay");
+const getLive = callable<[], Live>("get_live");
+// ns -> "33.33333" (ms con 5 decimales)
+const ms5 = (ns?: number) => ((ns ?? 0) / 1e6).toFixed(5);
 const installLayer = callable<[], State>("install_layer");
 const uninstallLayer = callable<[], State>("uninstall_layer");
 
@@ -77,6 +90,14 @@ function Content() {
   const [showMods, setShowMods] = useState(false);
   const [customText, setCustomText] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [live, setLive] = useState<Live>({ active: false });
+  // Lectura en vivo: se pide cada segundo mientras el panel esta abierto.
+  useEffect(() => {
+    const poll = () => getLive().then(setLive).catch(() => setLive({ active: false }));
+    poll();
+    const t = setInterval(poll, 1000);
+    return () => clearInterval(t);
+  }, []);
 
   const load = () => {
     setLoadError(null);
@@ -85,7 +106,7 @@ function Content() {
     Promise.race([getState(), timeout])
       .then((s) => {
         setState(s);
-        setConfig({ interval: s.interval, hz: s.hz, queue: s.queue, thread: !!s.thread, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls, disable_hdr: s.disable_hdr });
+        setConfig({ interval: s.interval, hz: s.hz, queue: s.queue, thread: !!s.thread, method: s.method, mods: s.mods, proton_log: s.proton_log, custom_dlls: s.custom_dlls, disable_hdr: s.disable_hdr, live: s.live ?? true });
         setCustomText(s.custom_dlls.join(", "));
         setShowMods(s.mods.length > 0 || s.custom_dlls.length > 0);
       })
@@ -166,6 +187,56 @@ function Content() {
 
   return (
     <>
+      <PanelSection title="Lectura en vivo">
+        {config.method !== "layer" ? (
+          <PanelSectionRow>
+            <Field label="Solo con la capa" description="Elige Ritmo → Método → Capa FlatlineonDeck: es la capa la que mide cada frame." />
+          </PanelSectionRow>
+        ) : (
+          <>
+            <PanelSectionRow>
+              <ToggleField
+                label="Medir en el juego (FLATLINE_LIVE=1)"
+                description="La capa mide cada frame y deja aquí la lectura cada medio segundo, en ms con 5 decimales. Si lo cambias, vuelve a copiar el comando."
+                checked={config.live ?? true}
+                onChange={(v) => update({ live: v })}
+              />
+            </PanelSectionRow>
+            {live.active ? (
+              <>
+                <PanelSectionRow>
+                  <Field
+                    label={`Pantalla: ${ms5(live.disp_last_ns)} ms`}
+                    description={`Último frame. Mín ${ms5(live.disp_min_ns)} · máx ${ms5(live.disp_max_ns)} ms · ${(live.fps ?? 0).toFixed(2)} FPS · por debajo de la meta: ${live.below} · llegaron tarde: ${live.late}`}
+                  />
+                </PanelSectionRow>
+                {live.app && (
+                  <PanelSectionRow>
+                    <Field
+                      label={`Línea App: ${ms5(live.app_last_ns)} ms`}
+                      description={`Entregas a gamescope. Mín ${ms5(live.app_min_ns)} · máx ${ms5(live.app_max_ns)} ms · más de 0,001 ms por debajo: ${live.app_below}`}
+                    />
+                  </PanelSectionRow>
+                )}
+                <PanelSectionRow>
+                  <Field
+                    label={`Meta: ${ms5(live.goal_ns)} ms`}
+                    description={`${live.n} refresco${(live.n ?? 1) > 1 ? "s" : ""} de ${ms5(live.period_ns)} ms (pantalla real a ${(live.hz ?? 0).toFixed(3)} Hz)`}
+                  />
+                </PanelSectionRow>
+              </>
+            ) : (
+              <PanelSectionRow>
+                <Field
+                  label="Sin lectura ahora"
+                  description="Aparece al jugar un juego con la capa y FLATLINE_LIVE=1 en su comando (se actualiza cada segundo)."
+                />
+              </PanelSectionRow>
+            )}
+          </>
+        )}
+      </PanelSection>
+
       <PanelSection title="Ritmo">
         <PanelSectionRow>
           <Field
@@ -343,6 +414,26 @@ function Content() {
             onChange={(v) => updateOverlay({ enabled: v })}
           />
         </PanelSectionRow>
+        {state.overlay.enabled && (
+          <>
+            <PanelSectionRow>
+              <ToggleField
+                label="Lectura precisa en la gráfica"
+                description="Añade «Ahora» con el último frame en ms con 5 decimales (el número de Steam lleva 1 decimal y es la media de medio segundo). Necesita la capa con FLATLINE_LIVE=1. Experimental."
+                checked={!!state.overlay.live_text}
+                onChange={(v) => updateOverlay({ live_text: v })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="Gráfica sensible (escala automática)"
+                description="La gráfica usa el mínimo y el máximo reales en vez de 0-50 ms, así se ven variaciones de décimas o centésimas. Ojo: con un ritmo perfecto, el ruido de microsegundos también se ve grande."
+                checked={!!state.overlay.dynamic}
+                onChange={(v) => updateOverlay({ dynamic: v })}
+              />
+            </PanelSectionRow>
+          </>
+        )}
         {state.overlay.enabled && (
           <>
             <PanelSectionRow>

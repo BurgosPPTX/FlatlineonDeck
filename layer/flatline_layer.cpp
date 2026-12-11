@@ -32,6 +32,8 @@
 //   FLATLINE_THREAD=1         hilo de presentacion (experimental): el juego entrega el frame y
 //                             sigue; un hilo de la capa lo suelta a gamescope en su refresco
 //   FLATLINE_APP=0            desactiva la regla de la linea App (puente de GPU)
+//   FLATLINE_LIVE=1           lectura en vivo: cada ~0,5 s deja sus medidas (ms con 5 decimales)
+//                             en $HOME/.cache/flatlineondeck/ para el plugin y la grafica
 //   FLATLINE_DEBUG=1          mensajes [flatline] en stderr
 //   DISABLE_FLATLINE_LAYER=1  la desactiva aunque este instalada
 
@@ -51,6 +53,15 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32  // solo para compilar las pruebas en Windows
+#include <direct.h>
+#include <process.h>
+#define getpid _getpid
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define FL_EXPORT extern "C" __attribute__((visibility("default")))
 
@@ -94,6 +105,12 @@ bool g_queue_mode = false;      // modo cola: no frenar al juego, solo marcar la
 bool g_thread = false;          // hilo de presentacion (FLATLINE_THREAD=1)
 bool g_app_rule = true;         // linea App >= meta (FLATLINE_APP=0 la desactiva)
 bool g_debug = false;
+// Lectura en vivo (FLATLINE_LIVE=1): cada ~0,5 s la capa deja sus medidas en
+// $HOME/.cache/flatlineondeck/ (live-<pid>.json para el panel del plugin y overlay.txt,
+// una linea, para la grafica de Steam con exec=cat).
+bool g_live = false;
+std::string g_live_dir;
+constexpr int64_t kLiveEveryNs = 500'000'000;
 
 void load_config() {
   static bool done = false;
@@ -112,6 +129,13 @@ void load_config() {
   if (const char* v = getenv("FLATLINE_THREAD")) g_thread = v[0] == '1';
   if (const char* v = getenv("FLATLINE_APP")) g_app_rule = v[0] != '0';
   if (const char* v = getenv("FLATLINE_DEBUG")) g_debug = v[0] == '1';
+  if (const char* v = getenv("FLATLINE_LIVE")) {
+    const char* home = getenv("HOME");
+    if (v[0] == '1' && home && home[0]) {
+      g_live = true;
+      g_live_dir = std::string(home) + "/.cache/flatlineondeck";
+    }
+  }
   if (g_debug)
     fprintf(stderr, "[flatline] capa v2 cargada: %u refrescos por frame%s\n", g_interval,
             g_thread ? ", hilo de presentacion" : "");
@@ -210,6 +234,15 @@ struct Swapchain {
   int64_t app_last = 0;
   int64_t app_min = INT64_MAX, app_max = 0;
   uint32_t app_n = 0, app_below = 0;
+  // Lectura en vivo (FLATLINE_LIVE=1): ventana de ~0,5 s. read_feedback prepara el texto y
+  // live_flush lo escribe despues de entregar el frame, fuera de los candados.
+  int64_t w_start = 0;
+  uint32_t w_frames = 0, w_below = 0, w_late = 0;
+  int64_t w_last = 0, w_min = INT64_MAX, w_max = 0;
+  int64_t wa_last = 0, wa_min = INT64_MAX, wa_max = 0;
+  uint32_t wa_n = 0, wa_below = 0;
+  std::string live_json, live_line;
+  bool live_ready = false;
   bool logged_mode = false;
   // Hilo de presentacion (FLATLINE_THREAD=1): como mucho un frame en espera.
   std::mutex sclock;            // la swapchain no se usa desde dos hilos a la vez (present/acquire)
@@ -260,6 +293,7 @@ void present_thread(Swapchain* sc);
 void flush_pending(Swapchain* sc);
 void stop_thread(Swapchain* sc);
 void bury_bridge(DeviceData* d, Swapchain* sc);
+void live_remove();
 
 std::vector<Swapchain*> swapchains_of(DeviceData* d) {
   std::vector<Swapchain*> out;
@@ -406,6 +440,7 @@ VKAPI_ATTR void VKAPI_CALL layer_DestroyDevice(VkDevice device, const VkAllocati
   for (Swapchain* sc : swapchains_of(d)) bury_bridge(d, sc);
   for (VkSemaphore s : d->grave_sems) d->DestroySemaphore(device, s, nullptr);
   for (VkFence f : d->grave_fences) d->DestroyFence(device, f, nullptr);
+  live_remove();
   d->DestroyDevice(device, alloc);
   std::lock_guard<std::mutex> l(g_lock);
   g_devices.erase(dkey(device));
@@ -484,6 +519,107 @@ void calibrate_period(Swapchain* sc, int64_t actual) {
   }
 }
 
+// ------------------------------------------------------- lectura en vivo
+//
+// FLATLINE_LIVE=1. Cada ~0,5 s la capa resume lo que midio (frames mostrados segun gamescope
+// y, con el puente de GPU, sus entregas, que son la linea App) y lo deja en
+// $HOME/.cache/flatlineondeck/: live-<pid>.json para el panel del plugin y overlay.txt (una
+// linea) para la grafica de Steam (exec=cat). El home es el mismo dentro y fuera del
+// contenedor de Proton. El texto se prepara al leer los tiempos y se escribe despues de
+// entregar el frame, fuera de los candados, para no tocar el ritmo.
+
+std::mutex g_live_lock;  // live_json/live_line: los prepara un hilo y los escribe otro
+
+void live_prepare(Swapchain* sc, int64_t goal) {
+  const int64_t now = g_now();
+  if (!sc->w_start) {
+    sc->w_start = now;
+    return;
+  }
+  if (now - sc->w_start < kLiveEveryNs || !sc->w_frames) return;
+  const double secs = double(now - sc->w_start) / 1e9;
+  const bool app = sc->dev->bridge && sc->wa_n;
+  const long long amin = app ? (long long)sc->wa_min : 0, amax = app ? (long long)sc->wa_max : 0;
+  char json[1024], line[192];
+  snprintf(json, sizeof json,
+           "{\"n\": %u, \"period_ns\": %lld, \"goal_ns\": %lld, \"hz\": %.5f, \"fps\": %.3f, "
+           "\"frames\": %u, \"disp_last_ns\": %lld, \"disp_min_ns\": %lld, \"disp_max_ns\": %lld, "
+           "\"below\": %u, \"late\": %u, \"thread\": %s, \"queue\": %s, \"app\": %s, "
+           "\"app_last_ns\": %lld, \"app_min_ns\": %lld, \"app_max_ns\": %lld, \"app_below\": %u}\n",
+           g_interval, (long long)sc->period, (long long)goal, 1e9 / double(sc->period),
+           sc->w_frames / secs, sc->w_frames, (long long)sc->w_last, (long long)sc->w_min,
+           (long long)sc->w_max, sc->w_below, sc->w_late, g_thread ? "true" : "false",
+           g_queue_mode ? "true" : "false", app ? "true" : "false", app ? (long long)sc->wa_last : 0LL,
+           amin, amax, app ? sc->wa_below : 0u);
+  if (app)
+    snprintf(line, sizeof line, "%.5f ms (%.5f-%.5f) | App %.5f ms", sc->w_last / 1e6, sc->w_min / 1e6,
+             sc->w_max / 1e6, sc->wa_last / 1e6);
+  else
+    snprintf(line, sizeof line, "%.5f ms (%.5f-%.5f)", sc->w_last / 1e6, sc->w_min / 1e6, sc->w_max / 1e6);
+  {
+    std::lock_guard<std::mutex> l(g_live_lock);
+    sc->live_json = json;
+    sc->live_line = line;
+    sc->live_ready = true;
+  }
+  sc->w_start = now;
+  sc->w_frames = sc->w_below = sc->w_late = 0;
+  sc->w_min = INT64_MAX;
+  sc->w_max = 0;
+  sc->wa_n = sc->wa_below = 0;
+  sc->wa_min = INT64_MAX;
+  sc->wa_max = 0;
+}
+
+void make_dir(const std::string& path) {
+#ifdef _WIN32
+  _mkdir(path.c_str());
+#else
+  mkdir(path.c_str(), 0755);
+#endif
+}
+
+// Escribe y renombra: quien lea el archivo nunca ve uno a medias.
+bool write_file_atomic(const std::string& path, const std::string& text) {
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+  if (fclose(f) != 0 || !ok) {
+    remove(tmp.c_str());
+    return false;
+  }
+#ifdef _WIN32
+  remove(path.c_str());  // en Windows rename no sustituye (solo se usa en las pruebas)
+#endif
+  return rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+std::string live_json_path() { return g_live_dir + "/live-" + std::to_string(getpid()) + ".json"; }
+
+void live_flush(Swapchain* sc) {
+  if (!g_live || !sc) return;
+  std::string json, line;
+  {
+    std::lock_guard<std::mutex> l(g_live_lock);
+    if (!sc->live_ready) return;
+    sc->live_ready = false;
+    json = sc->live_json;
+    line = sc->live_line;
+  }
+  make_dir(g_live_dir.substr(0, g_live_dir.rfind('/')));  // $HOME/.cache
+  make_dir(g_live_dir);
+  write_file_atomic(live_json_path(), json);
+  write_file_atomic(g_live_dir + "/overlay.txt", line);
+}
+
+// Al cerrar el juego: que la grafica y el panel no sigan mostrando la ultima lectura.
+void live_remove() {
+  if (!g_live) return;
+  remove(live_json_path().c_str());
+  remove((g_live_dir + "/overlay.txt").c_str());
+}
+
 // Lee los frames ya mostrados: fija la rejilla de refrescos y saca estadisticas.
 void read_feedback(Swapchain* sc) {
   DeviceData* d = sc->dev;
@@ -502,14 +638,17 @@ void read_feedback(Swapchain* sc) {
       sc->seen_actual = actual;
     }
     // desiredPresentTime = refresco pedido - P/2: salio tarde si paso de ese refresco
-    if (past[i].desiredPresentTime && actual > int64_t(past[i].desiredPresentTime) + sc->period)
+    if (past[i].desiredPresentTime && actual > int64_t(past[i].desiredPresentTime) + sc->period) {
       sc->late++;
+      sc->w_late++;
+    }
     // N=1: el frame no pide hora (sale lo antes posible), pero la capa le asigno un refresco.
     // Si salio despues, la GPU necesita mas margen: soltar los frames un poco antes.
     if (g_interval == 1 && !past[i].desiredPresentTime) {
       int64_t want = sc->slot_target[past[i].presentID % 64];
       if (want && actual > want + sc->period / 2) {
         sc->late++;
+        sc->w_late++;
         const int64_t max_lead = sc->period - sc->period / 8;
         if (sc->lead < max_lead) {
           sc->lead += sc->period / 8;
@@ -524,9 +663,15 @@ void read_feedback(Swapchain* sc) {
       if (iv > sc->max_iv) sc->max_iv = iv;
       if (iv < goal - sc->period / 2) sc->below++;
       sc->n++;
+      sc->w_last = iv;
+      if (iv < sc->w_min) sc->w_min = iv;
+      if (iv > sc->w_max) sc->w_max = iv;
+      if (iv < goal - sc->period / 2) sc->w_below++;
+      sc->w_frames++;
     }
     sc->last_actual = actual;
   }
+  if (g_live) live_prepare(sc, goal);
   if (g_debug && sc->n >= kStatsEvery) {
     // 5 decimales: la meta es N refrescos del periodo REAL de la pantalla, medido en
     // nanosegundos (calibrate_period), no el nominal de FLATLINE_HZ.
@@ -589,6 +734,11 @@ void app_mark(Swapchain* sc, int64_t planned) {
     if (iv > sc->app_max) sc->app_max = iv;
     if (iv < app_goal(sc) - 1'000) sc->app_below++;  // mas de 0,001 ms por debajo
     sc->app_n++;
+    sc->wa_last = iv;
+    if (iv < sc->wa_min) sc->wa_min = iv;
+    if (iv > sc->wa_max) sc->wa_max = iv;
+    if (iv < app_goal(sc) - 1'000) sc->wa_below++;
+    sc->wa_n++;
   }
   sc->app_last = now;
 }
@@ -920,6 +1070,12 @@ void present_thread(Swapchain* sc) {
     if (r != VK_SUCCESS) sc->deferred = r;
     sc->has_pending = false;
     sc->cv.notify_all();
+    if (g_live) {
+      // Lectura en vivo: escribir ahora, con el frame ya entregado y sin el candado.
+      lk.unlock();
+      live_flush(sc);
+      lk.lock();
+    }
   }
 }
 
@@ -972,7 +1128,11 @@ VkResult enqueue_present(Swapchain* sc, VkQueue queue, const VkPresentInfoKHR* i
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
-  if (!g_thread) return present_paced(queue, info);
+  if (!g_thread) {
+    VkResult r = present_paced(queue, info);
+    if (g_live && info->swapchainCount == 1) live_flush(swapchain_of(info->pSwapchains[0]));
+    return r;
+  }
   DeviceData* d = device_of(dkey(queue));
   Swapchain* sc = info->swapchainCount == 1 ? swapchain_of(info->pSwapchains[0]) : nullptr;
   // Solo se difieren presents sencillos: una swapchain y, como mucho, VkPresentIdKHR.
@@ -992,10 +1152,15 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const VkPres
   }
   // Present que no sabemos diferir: el de siempre, con las colas y la swapchain bloqueadas.
   if (sc) flush_pending(sc);
-  std::unique_lock<std::mutex> sl;
-  if (sc) sl = std::unique_lock<std::mutex>(sc->sclock);
-  std::lock_guard<std::mutex> ql(d->qlock);
-  return present_paced(queue, info);
+  VkResult r;
+  {
+    std::unique_lock<std::mutex> sl;
+    if (sc) sl = std::unique_lock<std::mutex>(sc->sclock);
+    std::lock_guard<std::mutex> ql(d->qlock);
+    r = present_paced(queue, info);
+  }
+  if (g_live && sc) live_flush(sc);
+  return r;
 }
 
 // --- funciones de cola y de swapchain, solo con el hilo de presentacion

@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 import decky
 
@@ -48,6 +49,10 @@ SETTINGS_DIR = _decky_attr(
 SETTINGS_PATH = os.path.join(SETTINGS_DIR, "settings.json")
 OVERLAY_BACKUP_PATH = os.path.join(SETTINGS_DIR, "mangoapp_backup.conf")
 LAUNCH_FILE = os.path.join(DECKY_USER_HOME, "Downloads", "flatlineondeck-comando.txt")
+# Lectura en vivo de la capa (FLATLINE_LIVE=1): live-<pid>.json y overlay.txt.
+LIVE_DIR = os.path.join(DECKY_USER_HOME, ".cache", "flatlineondeck")
+LIVE_OVERLAY = os.path.join(LIVE_DIR, "overlay.txt")
+LIVE_MAX_AGE = 3.0  # s: mas viejo que esto = no hay juego midiendo ahora
 WATCH_INTERVAL = 2.0
 SESSION_REFRESH_TICKS = 15  # re-buscar la config de mangoapp cada ~30 s
 
@@ -83,7 +88,12 @@ DEFAULT_SETTINGS = {
     "custom_dlls": [],
     "disable_hdr": False,
     "proton_log": False,
+    # Lectura en vivo de la capa en el comando (FLATLINE_LIVE=1).
+    "live": True,
+    # live_text: lectura precisa en la grafica (exec=cat overlay.txt).
+    # dynamic: grafica con escala automatica (dynamic_frame_timing), mas sensible.
     "overlay": {"enabled": False, "style": "minimal", "position": "top-left",
+                "live_text": False, "dynamic": False,
                 "lows": True, "warn": True},
 }
 
@@ -377,6 +387,7 @@ class Plugin:
             "hz_options": hz_options(self.panel),
             "queue": bool(self.settings.get("queue")),
             "thread": bool(self.settings.get("thread")),
+            "live": bool(self.settings.get("live", True)),
             "options": fps_options(self._hz()),
             "interval": self._valid_interval(self.settings["interval"]),
             "method": self.settings["method"] if self.settings["method"] in METHODS else "dxvk",
@@ -418,7 +429,15 @@ class Plugin:
             lines.append(f"custom_text=Meta {1000.0 / target:.5f} ms")
             lines += ["fps_color_change", f"fps_value={lo},{hi}",
                       f"fps_color={WARN_COLORS['slow']},{WARN_COLORS['ok']},{WARN_COLORS['fast']}"]
+        if ov.get("live_text"):
+            # mangoapp vuelve a ejecutar exec cada fps_sampling_period (0,5 s): muestra la
+            # ultima lectura de la capa con 5 decimales (su propio numero de ms lleva 1 y es
+            # la media de medio segundo).
+            lines += ["custom_text=Ahora", f"exec=cat '{LIVE_OVERLAY}' 2>/dev/null"]
         lines += OVERLAY_STYLES.get(ov["style"], OVERLAY_STYLES["minimal"])
+        if ov.get("dynamic"):
+            # Escala de la grafica = minimo y maximo reales (no 0-50 ms) y con eje visible.
+            lines += ["dynamic_frame_timing", "frame_timing_detailed"]
         if ov.get("lows", True):
             lines.append("fps_metrics=0.001,0.0001")  # 0.1% y 0.01% low
         return "\n".join(lines) + "\n"
@@ -491,8 +510,55 @@ class Plugin:
             decky.logger.exception("No se pudo guardar la copia de la config de mangoapp")
 
     # ---------------- bucle (solo la grafica)
+    def _clean_live(self):
+        """Borra lecturas viejas (juego cerrado o colgado): que la grafica no muestre datos de antes."""
+        now = time.time()
+        try:
+            names = os.listdir(LIVE_DIR)
+        except OSError:
+            return
+        for name in names:
+            path = os.path.join(LIVE_DIR, name)
+            try:
+                age = now - os.path.getmtime(path)
+                if (name == "overlay.txt" and age > LIVE_MAX_AGE + 2) or \
+                        (name.startswith("live-") and age > 60):
+                    os.remove(path)
+            except OSError:
+                pass
+
+    def _read_live(self):
+        """La lectura mas reciente de la capa, o {"active": False} si no hay ninguna al dia."""
+        best, best_mtime = None, 0.0
+        try:
+            names = os.listdir(LIVE_DIR)
+        except OSError:
+            names = []
+        for name in names:
+            if not (name.startswith("live-") and name.endswith(".json")):
+                continue
+            path = os.path.join(LIVE_DIR, name)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if mtime > best_mtime:
+                best, best_mtime = path, mtime
+        age = time.time() - best_mtime
+        if not best or age > LIVE_MAX_AGE:
+            return {"active": False}
+        try:
+            with open(best) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {"active": False}
+        data["active"] = True
+        data["age"] = round(age, 2)
+        return data
+
     def _tick(self):
         self._ticks += 1
+        self._clean_live()
         if self._ticks % SESSION_REFRESH_TICKS == 0 or not self._overlay_path():
             self.session = find_session_env()
         self._enforce_overlay()
@@ -523,6 +589,7 @@ class Plugin:
         if hz in hz_options(self.panel):
             self.settings["hz"] = hz
         self.settings["thread"] = bool(config.get("thread", False))
+        self.settings["live"] = bool(config.get("live", True))
         self.settings["queue"] = bool(config.get("queue", False)) and not self.settings["thread"]
         self.settings["interval"] = self._valid_interval(config.get("interval"))
         if config.get("method") in METHODS:
@@ -550,6 +617,10 @@ class Plugin:
         path = await asyncio.to_thread(write_user_file, LAUNCH_FILE, text)
         return {"path": path, "state": await asyncio.to_thread(self._state)}
 
+    async def get_live(self):
+        self._ensure_init()
+        return await asyncio.to_thread(self._read_live)
+
     async def install_layer(self):
         self._ensure_init()
         await asyncio.to_thread(install_layer)
@@ -568,7 +639,7 @@ class Plugin:
             ov["style"] = overlay["style"]
         if overlay.get("position") in POSITIONS:
             ov["position"] = overlay["position"]
-        for key in ("lows", "warn"):
+        for key in ("lows", "warn", "live_text", "dynamic"):
             if key in overlay:
                 ov[key] = bool(overlay[key])
         self._save_settings()

@@ -20,6 +20,7 @@ export interface LaunchConfig {
   proton_log: boolean;
   custom_dlls: string[];  // otros DLL escritos a mano (sin .dll)
   disable_hdr: boolean;   // juego en SDR aunque la pantalla admita HDR
+  live?: boolean;         // lectura en vivo de la capa (FLATLINE_LIVE=1)
 }
 
 export const METHOD_OPTIONS: { data: Method; label: string }[] = [
@@ -79,7 +80,8 @@ export function buildLaunchCommand(cfg: LaunchConfig): string {
     parts.push(
       `FLATLINE_LAYER=1 FLATLINE_INTERVAL=${n} FLATLINE_HZ=${hz}` +
         (queue ? " FLATLINE_QUEUE=1" : "") +
-        (thread ? " FLATLINE_THREAD=1" : ""),
+        (thread ? " FLATLINE_THREAD=1" : "") +
+        (cfg.live ? " FLATLINE_LIVE=1" : ""),
     );
   parts.push(`DXVK_CONFIG="${dxvk}"`);
   // DXVK_HDR=0: la DXGI de DXVK (tambien la de DX12 en Proton) no ofrece HDR al juego.

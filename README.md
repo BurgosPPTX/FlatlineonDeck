@@ -108,10 +108,26 @@ FLATLINE_LAYER=1 FLATLINE_INTERVAL=3 FLATLINE_HZ=90 DXVK_CONFIG="dxgi.syncInterv
 | `DXVK_HDR=0 PROTON_ENABLE_HDR=0` | Opción *Imagen → Desactivar HDR*: el juego no ve la pantalla como HDR y se queda en SDR. Solo en ese juego, y solo para DirectX en Proton |
 | `FLATLINE_DEBUG=1`, `PROTON_LOG=1` | Modo diagnóstico: mensajes `[flatline]` en `~/steam-<appid>.log` |
 | `FLATLINE_QUEUE=1` | Modo cola: el juego adelanta frames y la capa solo marca su hora. Con él, el comando no lleva `maxFrameLatency=1` |
+| `FLATLINE_LIVE=1` | Lectura en vivo: cada medio segundo la capa deja sus medidas (ms con 5 decimales) en `~/.cache/flatlineondeck/` para el panel y la gráfica. El plugin lo pone por defecto |
 | `FLATLINE_THREAD=1` | Hilo de presentación (activado por defecto): el juego entrega el frame y sigue; un hilo de la capa espera a que la GPU lo termine y lo entrega a gamescope a su hora, sin que la línea App baje de la meta. Sustituye al modo cola |
 | `FLATLINE_APP=0` | Desactiva la regla de la línea App del hilo de presentación (sin puente de GPU) |
 | `FLATLINE_MODE=timer` | Fuerza el modo temporizador |
 | `DISABLE_FLATLINE_LAYER=1` | Desactiva la capa aunque esté instalada |
+
+### Lectura en vivo (ms con 5 decimales)
+
+Mientras juegas, abre el menú de acceso rápido (···) → FlatlineonDeck. Arriba del todo, **Lectura en vivo** se actualiza cada segundo:
+
+- **Pantalla:** cuánto duró el último frame en pantalla, con el mínimo y el máximo del último medio segundo, los FPS reales, y cuántos frames salieron por debajo de la meta o llegaron tarde.
+- **Línea App** (con el hilo de presentación): los intervalos entre las entregas de la capa a gamescope, que es lo que marca la línea App del overlay de Steam.
+- **Meta:** N refrescos del periodo **real** de la pantalla, medido por la capa (por ejemplo, 3 × 11,11111 ms a 90,000 Hz).
+
+Lo mide la capa dentro del juego, así que necesita `FLATLINE_LIVE=1` en el comando (*Lectura en vivo → Medir en el juego*, activado por defecto). Cada medio segundo escribe `~/.cache/flatlineondeck/live-<pid>.json` y `overlay.txt`, después de entregar el frame y fuera de los candados, para no afectar al ritmo. Al cerrar el juego, los borra.
+
+La gráfica de Steam muestra los ms con 1 decimal y como **media de medio segundo**: es fijo en mangoapp y no se puede cambiar. Para verlos con 5 decimales encima del juego, en *Gráfica en pantalla* hay dos opciones:
+
+- **Lectura precisa en la gráfica** (experimental): añade `custom_text=Ahora` y `exec=cat ~/.cache/flatlineondeck/overlay.txt`. mangoapp vuelve a ejecutar `exec` cada medio segundo y muestra, por ejemplo, `Ahora 33.33333 ms (33.33333-44.44444) | App 33.33310 ms`.
+- **Gráfica sensible (escala automática):** `dynamic_frame_timing` y `frame_timing_detailed`. La gráfica usa el mínimo y el máximo reales en vez de 0–50 ms, con su escala visible, así que se ven variaciones de décimas o centésimas. Con un ritmo perfecto, el ruido de microsegundos también se ve grande: fíjate en los números de la escala.
 
 ### Comprobar que funciona
 
@@ -152,6 +168,7 @@ El plugin puede reescribir la configuración de `mangoapp`, el overlay de rendim
 - **Estilo** mínimo o completo, y **posición**.
 - **0.1% y 0.01% low** (`fps_metrics`).
 - **Aviso de meta:** muestra `Meta 33.33333 ms` y colorea los FPS: verde en la meta, naranja si no llega, rojo si va más rápido.
+- **Lectura precisa en la gráfica** y **gráfica sensible:** ver *Lectura en vivo*, arriba.
 
 Al apagarla se restaura lo que tenía Steam.
 

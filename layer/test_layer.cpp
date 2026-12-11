@@ -58,6 +58,7 @@ struct Mock {
 } M;
 static bool g_mailbox = false;
 static int64_t g_last_period = 0;  // periodo de pantalla que midio la capa (calibrado)
+static std::string g_live_json, g_live_line;  // lo ultimo que escribio la lectura en vivo
 
 static int64_t next_vblank(int64_t t) {
   int64_t k = (t - kPhase + kP - 1) / kP;
@@ -303,9 +304,32 @@ static void run(uint32_t interval, bool timing, int64_t fixed_work = 0, int late
            interval, M.released.size(), min_rel / 1e6);
   }
   if (Swapchain* s = swapchain_of(sc)) g_last_period = s->period;
+  std::string live_json, live_line;
+  if (g_live) {
+    auto read_all = [](const std::string& p) {
+      std::string out;
+      if (FILE* f = fopen(p.c_str(), "rb")) {
+        char buf[2048];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+        fclose(f);
+      }
+      return out;
+    };
+    live_json = read_all(live_json_path());
+    live_line = read_all(g_live_dir + "/overlay.txt");
+    g_live_json = live_json;
+    g_live_line = live_line;
+  }
   ((PFN_vkDestroySwapchainKHR)gdpa(dev, "vkDestroySwapchainKHR"))(dev, sc, nullptr);
   ((PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice"))(dev, nullptr);
   ((PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance"))(inst, nullptr);
+  if (g_live) {
+    // Al cerrar el juego (DestroyDevice) la lectura desaparece.
+    FILE* f = fopen((g_live_dir + "/overlay.txt").c_str(), "rb");
+    CHECK(f == nullptr);
+    if (f) fclose(f);
+  }
 }
 
 
@@ -355,6 +379,24 @@ int main() {
   }
   kP = 11'111'111;
   g_period_env = 0;
+
+  // Lectura en vivo (FLATLINE_LIVE=1): juego a tiempo a 30 FPS en una pantalla de 90 Hz.
+  printf("Lectura en vivo:\n");
+  g_live = true;
+  g_live_dir = "flatline_live_test";
+  run(3, true, 20'000'000);
+  printf("   overlay.txt: %s\n   live.json: %s", g_live_line.c_str(), g_live_json.c_str());
+  CHECK(g_live_line == "33.33333 ms (33.33333-33.33333)");
+  CHECK(g_live_json.find("\"goal_ns\": 33333333,") != std::string::npos);
+  CHECK(g_live_json.find("\"disp_last_ns\": 33333333,") != std::string::npos);
+  CHECK(g_live_json.find("\"below\": 0,") != std::string::npos);
+  CHECK(g_live_json.find("\"fps\": 30.") != std::string::npos || g_live_json.find("\"fps\": 29.9") != std::string::npos);
+  g_live = false;
+#ifdef _WIN32
+  _rmdir("flatline_live_test");
+#else
+  rmdir("flatline_live_test");
+#endif
 
   printf("OK todo\n");
   return 0;

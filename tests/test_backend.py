@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -76,6 +77,44 @@ async def run():
     check(r["hz"] == 80 and r["target_fps"] in (40, 20), r)
     r = (await p.save_config({"hz": 75, "interval": 2}, "x"))["state"]
     check(r["hz"] == 80, r)  # 75 Hz no se ofrece: se queda la anterior
+
+    # Lectura en vivo: el comando la activa por defecto y se puede quitar
+    check(st["live"] is True, st)
+    r = (await p.save_config({"interval": 3, "hz": 90, "live": False}, "x"))["state"]
+    check(r["live"] is False, r)
+    await p.save_config({"interval": 3, "hz": 90}, "x")
+
+    # Lectura en vivo: archivo reciente de la capa -> activa; viejo -> sin lectura
+    check((await p.get_live()) == {"active": False}, "sin archivos")
+    os.makedirs(main.LIVE_DIR, exist_ok=True)
+    live_path = os.path.join(main.LIVE_DIR, "live-4242.json")
+    with open(live_path, "w") as f:
+        f.write('{"n": 3, "period_ns": 11111111, "goal_ns": 33333333, "hz": 90.00000, "fps": 30.000, '
+                '"frames": 15, "disp_last_ns": 33333333, "disp_min_ns": 33333333, "disp_max_ns": 44444444, '
+                '"below": 0, "late": 1, "thread": true, "queue": false, "app": true, "app_last_ns": 33333210, '
+                '"app_min_ns": 33331000, "app_max_ns": 33336000, "app_below": 2}\n')
+    live = await p.get_live()
+    check(live["active"] and live["goal_ns"] == 33333333 and live["app_last_ns"] == 33333210, live)
+    old = time.time() - 10
+    os.utime(live_path, (old, old))
+    check((await p.get_live()) == {"active": False}, "archivo viejo")
+    # Limpieza: overlay.txt viejo y live-*.json de hace mas de un minuto se borran
+    with open(main.LIVE_OVERLAY, "w") as f:
+        f.write("33.33333 ms (33.33333-33.33333)")
+    os.utime(main.LIVE_OVERLAY, (old, old))
+    very_old = time.time() - 120
+    os.utime(live_path, (very_old, very_old))
+    p._clean_live()
+    check(not os.path.exists(main.LIVE_OVERLAY) and not os.path.exists(live_path), os.listdir(main.LIVE_DIR))
+
+    # Grafica: lectura precisa (exec) y escala automatica, solo si se activan
+    txt = p._overlay_text()
+    check("exec=" not in txt and "dynamic_frame_timing" not in txt, txt)
+    await p.set_overlay({"enabled": False, "live_text": True, "dynamic": True})
+    txt = p._overlay_text()
+    check("custom_text=Ahora" in txt and f"exec=cat '{main.LIVE_OVERLAY}' 2>/dev/null" in txt, txt)
+    check("dynamic_frame_timing" in txt and "frame_timing_detailed" in txt, txt)
+    check(txt.index("custom_text=Ahora") < txt.index("exec="), txt)  # la lectura va tras su etiqueta
 
     # Capa: instalar / desinstalar en la carpeta del usuario
     if os.path.exists(main.LAYER_BUNDLED):

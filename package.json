@@ -1,6 +1,6 @@
 {
   "name": "flatlineondeck",
-  "version": "1.7.1",
+  "version": "1.8.0",
   "description": "Frame pacing para SteamOS modo juego (Decky Loader)",
   "type": "module",
   "scripts": {
