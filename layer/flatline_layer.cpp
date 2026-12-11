@@ -157,7 +157,7 @@ void* dkey(T handle) { return *reinterpret_cast<void**>(handle); }
 template <typename T>
 uint64_t h64(T handle) {
   uint64_t v = 0;
-  static_assert(sizeof(T) == sizeof(uint64_t), "solo 64 bits");
+  static_assert(sizeof(T) == sizeof(uint64_t), "handle no dispatchable: 64 bits tambien en 32 bits");
   memcpy(&v, &handle, sizeof(v));
   return v;
 }

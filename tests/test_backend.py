@@ -125,15 +125,32 @@ async def run():
     check("dynamic_frame_timing" in txt and "frame_timing_detailed" in txt, txt)
     check(txt.index("custom_text=Ahora") < txt.index("exec="), txt)  # la lectura va tras su etiqueta
 
-    # Capa: instalar / desinstalar en la carpeta del usuario
-    if os.path.exists(main.LAYER_BUNDLED):
-        st = await p.install_layer()
-        check(st["layer"]["installed"] and st["layer"]["up_to_date"], st["layer"])
-        man = json.load(open(main.LAYER_JSON))
-        check(man["layer"]["library_path"] == main.LAYER_LIB, man)
-        check(man["layer"]["enable_environment"] == {"FLATLINE_LAYER": "1"}, man)
-        st = await p.uninstall_layer()
-        check(not st["layer"]["installed"], st["layer"])
+    # Capa: instalar / desinstalar en la carpeta del usuario, en 64 y 32 bits
+    check([a["arch"] for a in main.LAYER_ARCHES] == ["64", "32"], main.LAYER_ARCHES)
+    for a in main.LAYER_ARCHES:
+        check(os.path.exists(a["bundled"]), f"el repositorio no trae {a['bundled']}")
+    st = await p.get_state()
+    check(not st["layer"]["installed"] and not st["layer"]["up_to_date"], st["layer"])
+    st = await p.install_layer()
+    check(st["layer"]["installed"] and st["layer"]["up_to_date"], st["layer"])
+    check([(a["arch"], a["installed"]) for a in st["layer"]["arches"]] == [("64", True), ("32", True)], st["layer"])
+    names = set()
+    for a in main.LAYER_ARCHES:
+        man = json.load(open(a["json"]))["layer"]
+        check(man["library_path"] == a["lib"] and man["library_arch"] == a["arch"], man)
+        check(man["enable_environment"] == {"FLATLINE_LAYER": "1"}, man)
+        check(open(a["lib"], "rb").read() == open(a["bundled"], "rb").read(), a["lib"])
+        names.add(man["name"])
+    check(names == {"VK_LAYER_FLATLINE_pacing", "VK_LAYER_FLATLINE_pacing_32"}, names)
+    # Instalacion de la v1.9 (solo 64 bits): el panel debe ofrecer "Actualizar capa"
+    os.remove(main.LAYER_ARCHES[1]["lib"])
+    os.remove(main.LAYER_ARCHES[1]["json"])
+    st = await p.get_state()
+    check(st["layer"]["installed"] and not st["layer"]["up_to_date"], st["layer"])
+    st = await p.uninstall_layer()
+    check(not st["layer"]["installed"], st["layer"])
+    for a in main.LAYER_ARCHES:
+        check(not os.path.exists(a["lib"]) and not os.path.exists(a["json"]), a)
 
     print("OK backend")
 

@@ -36,7 +36,10 @@ interface State {
   hz: number; hz_options: number[]; queue: boolean; thread?: boolean; live?: boolean;
   platform?: Platform; opengl?: boolean;
   mods: string[]; proton_log: boolean; method: Method; custom_dlls: string[]; disable_hdr: boolean;
-  layer: { bundled: boolean; installed: boolean; up_to_date: boolean; path: string };
+  layer: {
+    bundled: boolean; installed: boolean; up_to_date: boolean; path: string;
+    arches?: { arch: string; bundled: boolean; installed: boolean; up_to_date: boolean }[];
+  };
   overlay: Overlay; overlay_file: string | null; current_hz: number | null;
 }
 
@@ -337,7 +340,7 @@ function Content() {
                     : !state.layer.installed
                       ? "No instalada. Instálala una vez; solo se activa en los juegos con FLATLINE_LAYER=1."
                       : state.layer.up_to_date
-                        ? `Instalada ✓ (${state.layer.path})`
+                        ? `Instalada ✓ (${(state.layer.arches ?? []).filter((a) => a.installed).map((a) => a.arch).join(" y ") || "64"} bits, en ${state.layer.path})`
                         : "Instalada, pero hay una versión nueva en el plugin: actualízala."
                 }
               />
@@ -441,10 +444,10 @@ function Content() {
             label="Funciona con"
             description={native
               ? (config.opengl
-                ? "Juego nativo de Linux con OpenGL, traducido a Vulkan con Zink (experimental). Solo juegos de 64 bits."
-                : "Juego nativo de Linux con Vulkan. Si el juego usa OpenGL, activa «El juego usa OpenGL (Zink)». Solo juegos de 64 bits.")
+                ? "Juego nativo de Linux con OpenGL, traducido a Vulkan con Zink (experimental). Juegos de 64 y 32 bits."
+                : "Juego nativo de Linux con Vulkan. Si el juego usa OpenGL, activa «El juego usa OpenGL (Zink)». Juegos de 64 y 32 bits.")
               : config.method === "layer"
-                ? "Cualquier juego que presente con Vulkan: DirectX 9-12 en Proton y Vulkan nativo. Solo juegos de 64 bits."
+                ? "Cualquier juego que presente con Vulkan: DirectX 9-12 en Proton y Vulkan nativo, de 64 y 32 bits."
                 : "Juegos DirectX 9, 10 y 11 en Proton (DXVK), en ventana o ventana sin bordes."}
           />
         </PanelSectionRow>

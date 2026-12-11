@@ -63,11 +63,26 @@ PLATFORMS = {"proton", "native"}  # juego de Windows con Proton / juego nativo d
 # Capa Vulkan propia (layer/flatline_layer.cpp). Va dentro del plugin y se instala
 # en la carpeta del usuario como capa implicita: solo se activa con FLATLINE_LAYER=1.
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
-LAYER_BUNDLED = os.path.join(PLUGIN_DIR, "bin", "libflatline_layer.so")
-LAYER_LIB = os.path.join(DECKY_USER_HOME, ".local", "share", "flatlineondeck", "libflatline_layer.so")
-LAYER_JSON = os.path.join(DECKY_USER_HOME, ".local", "share", "vulkan", "implicit_layer.d",
-                          "flatlineondeck.json")
-LAYER_NAME = "VK_LAYER_FLATLINE_pacing"
+LAYER_DIR = os.path.join(DECKY_USER_HOME, ".local", "share", "flatlineondeck")
+LAYER_JSON_DIR = os.path.join(DECKY_USER_HOME, ".local", "share", "vulkan", "implicit_layer.d")
+# Dos versiones de la capa: x86_64 para juegos de 64 bits y x86 para los de 32 bits (nativos
+# antiguos y juegos DX9 de 32 bits en Proton). Cada una con su manifiesto: el cargador de Vulkan
+# de cada juego solo puede abrir la de su arquitectura y se salta la otra (como MangoHud).
+LAYER_ARCHES = [
+    {"arch": "64", "name": "VK_LAYER_FLATLINE_pacing",
+     "bundled": os.path.join(PLUGIN_DIR, "bin", "libflatline_layer.so"),
+     "lib": os.path.join(LAYER_DIR, "libflatline_layer.so"),
+     "json": os.path.join(LAYER_JSON_DIR, "flatlineondeck.json")},
+    {"arch": "32", "name": "VK_LAYER_FLATLINE_pacing_32",
+     "bundled": os.path.join(PLUGIN_DIR, "bin", "libflatline_layer32.so"),
+     "lib": os.path.join(LAYER_DIR, "libflatline_layer32.so"),
+     "json": os.path.join(LAYER_JSON_DIR, "flatlineondeck32.json")},
+]
+# La de 64 bits con los nombres de antes (instalaciones y pruebas existentes).
+LAYER_BUNDLED = LAYER_ARCHES[0]["bundled"]
+LAYER_LIB = LAYER_ARCHES[0]["lib"]
+LAYER_JSON = LAYER_ARCHES[0]["json"]
+LAYER_NAME = LAYER_ARCHES[0]["name"]
 MOD_DLLS = {"dinput8", "dxgi", "d3d11", "d3d9", "winmm", "version", "dsound", "winhttp",
             "d3dcompiler_47"}
 CUSTOM_DLL_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,39}$")  # otros DLL escritos a mano
@@ -231,13 +246,16 @@ def file_sha256(path):
         return None
 
 
-def layer_manifest():
+def layer_manifest(arch=None):
+    arch = arch or LAYER_ARCHES[0]
     return {
         "file_format_version": "1.0.0",
         "layer": {
-            "name": LAYER_NAME,
+            "name": arch["name"],
             "type": "GLOBAL",
-            "library_path": LAYER_LIB,
+            "library_path": arch["lib"],
+            # Los cargadores recientes se saltan la de otra arquitectura sin intentar abrirla.
+            "library_arch": arch["arch"],
             "api_version": "1.4.0",
             "implementation_version": "1",
             "description": "FlatlineonDeck: cada frame se queda en pantalla al menos N refrescos",
@@ -251,43 +269,61 @@ def layer_manifest():
 
 
 def layer_status():
-    bundled = file_sha256(LAYER_BUNDLED)
-    installed = file_sha256(LAYER_LIB)
+    arches = []
+    for a in LAYER_ARCHES:
+        bundled = file_sha256(a["bundled"])
+        installed = file_sha256(a["lib"])
+        arches.append({
+            "arch": a["arch"],
+            "bundled": bundled is not None,
+            "installed": installed is not None and os.path.exists(a["json"]),
+            "up_to_date": bundled is None or (installed is not None and installed == bundled),
+        })
+    main_arch = arches[0]
     return {
-        "bundled": bundled is not None,
-        "installed": installed is not None and os.path.exists(LAYER_JSON),
-        "up_to_date": installed is not None and installed == bundled,
-        "path": LAYER_LIB,
+        "bundled": main_arch["bundled"],
+        "installed": main_arch["installed"],
+        # Al dia = todas las que trae el plugin instaladas e iguales (tras actualizar desde la
+        # v1.9, falta la de 32 bits y el panel ofrece "Actualizar capa").
+        "up_to_date": all(a["up_to_date"] and (a["installed"] or not a["bundled"]) for a in arches),
+        "arches": arches,
+        "path": LAYER_DIR,
     }
 
 
 def install_layer():
     if not os.path.exists(LAYER_BUNDLED):
         raise FileNotFoundError("Este plugin no trae bin/libflatline_layer.so")
-    ensure_user_dir(os.path.dirname(LAYER_LIB))
-    ensure_user_dir(os.path.dirname(LAYER_JSON))
-    tmp = LAYER_LIB + ".tmp"
-    shutil.copyfile(LAYER_BUNDLED, tmp)
-    os.chmod(tmp, 0o755)
-    os.replace(tmp, LAYER_LIB)  # reemplazo atomico: un juego abierto sigue con la version vieja
-    with open(LAYER_JSON, "w") as f:
-        json.dump(layer_manifest(), f, indent=2)
+    ensure_user_dir(LAYER_DIR)
+    ensure_user_dir(LAYER_JSON_DIR)
     ids = _user_ids()
-    if ids:
-        for path in (LAYER_LIB, LAYER_JSON):
-            try:
-                os.chown(path, *ids)
-            except OSError:
-                pass
-    decky.logger.info(f"Capa instalada en {LAYER_LIB}")
+    installed = []
+    for a in LAYER_ARCHES:
+        if not os.path.exists(a["bundled"]):
+            continue  # paquete sin la de 32 bits: se instala solo la de 64
+        tmp = a["lib"] + ".tmp"
+        shutil.copyfile(a["bundled"], tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, a["lib"])  # reemplazo atomico: un juego abierto sigue con la version vieja
+        with open(a["json"], "w") as f:
+            json.dump(layer_manifest(a), f, indent=2)
+        if ids:
+            for path in (a["lib"], a["json"]):
+                try:
+                    os.chown(path, *ids)
+                except OSError:
+                    pass
+        installed.append(a["arch"])
+    decky.logger.info(f"Capa instalada en {LAYER_DIR} ({' y '.join(installed)} bits)")
 
 
 def uninstall_layer():
-    for path in (LAYER_JSON, LAYER_LIB):
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
+    for a in LAYER_ARCHES:
+        for path in (a["json"], a["lib"]):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
     decky.logger.info("Capa desinstalada")
 
 

@@ -12,7 +12,7 @@ if ($LASTEXITCODE -ne 0) { throw "pnpm run build fallo" }
 $ErrorActionPreference = "Stop"
 
 $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-$files = "plugin.json", "package.json", "main.py", "README.md", "LICENSE", "dist/index.js", "bin/libflatline_layer.so"
+$files = "plugin.json", "package.json", "main.py", "README.md", "LICENSE", "dist/index.js", "bin/libflatline_layer.so", "bin/libflatline_layer32.so"
 foreach ($f in $files) { if (-not (Test-Path $f)) { throw "Falta $f" } }
 
 New-Item -ItemType Directory -Force release | Out-Null

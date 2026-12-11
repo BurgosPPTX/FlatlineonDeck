@@ -156,7 +156,14 @@ linea App (entregas de la capa): 451 frames, minimo 33.33210 ms, maximo 44.45012
 - **En pantalla, el tiempo de cada frame es exacto.** Cada frame dura N refrescos enteros, y el refresco lo marca el reloj del propio panel, no un temporizador. La capa mide ese periodo real con los instantes que informa gamescope (con al menos 2 s de muestras, el error queda en nanosegundos). Si el panel va a 89,99676 Hz en vez de 90,00000, la meta real es 33,33450 ms, y la capa la sigue. Si usara 33,33333 a la fuerza, se iría desfasando y cada pocos segundos perdería un refresco (un tirón).
 - **La línea App no puede ser exacta a 5 decimales.** Gamescope la anota cuando recibe cada frame ya terminado, y ese instante depende de cuándo el sistema operativo despierta a cada programa. Eso varía unos microsegundos de un frame a otro (cuarto o quinto decimal). Ningún limitador puede eliminar esa variación, tampoco RivaTuner en Windows: si su lectura parece perfecta es porque la muestra con menos decimales. El overlay de Steam la muestra con 1 decimal. La capa admite hasta 0,02 ms por debajo en sus propias entregas para no ir acumulando retraso respecto a la pantalla; apretar más ese margen haría que, cada cierto tiempo, se perdiera un refresco en pantalla, que es justo lo que importa.
 
-La capa se instala en `~/.local/share/flatlineondeck/` y su manifiesto en `~/.local/share/vulkan/implicit_layer.d/flatlineondeck.json`. Para quitarla, pulsa **Desinstalar capa** en el plugin o borra esos dos archivos.
+La capa se instala en dos versiones, una para juegos de 64 bits y otra para los de 32 bits (juegos nativos antiguos y juegos de Windows de 32 bits en Proton, muy comunes en DirectX 9):
+
+| Versión | Librería | Manifiesto (`~/.local/share/vulkan/implicit_layer.d/`) |
+|---|---|---|
+| 64 bits | `~/.local/share/flatlineondeck/libflatline_layer.so` | `flatlineondeck.json` (`VK_LAYER_FLATLINE_pacing`) |
+| 32 bits | `~/.local/share/flatlineondeck/libflatline_layer32.so` | `flatlineondeck32.json` (`VK_LAYER_FLATLINE_pacing_32`) |
+
+El cargador de Vulkan de cada juego solo puede abrir la de su arquitectura y se salta la otra (los manifiestos llevan `library_arch`, y los cargadores antiguos simplemente no consiguen abrir la que no es suya), igual que hace MangoHud. Se activan con el mismo comando. Para quitarlas, pulsa **Desinstalar capa** en el plugin o borra esos cuatro archivos. Si vienes de la v1.9 o anterior, el panel pide **Actualizar capa** para instalar la de 32 bits.
 
 ### Método alternativo: VSync de DXVK
 
@@ -183,7 +190,7 @@ FLATLINE_LAYER=1 FLATLINE_INTERVAL=3 FLATLINE_HZ=90 FLATLINE_THREAD=1 FLATLINE_L
 **Cómo saber si funciona.** Juega un momento y abre el panel: si la **Lectura en vivo** muestra números, la capa está marcando el ritmo en ese juego. Si no aparece nada con un juego nativo, lo más probable es que use OpenGL: activa la opción de Zink, vuelve a copiar el comando y prueba otra vez.
 
 **Límites.**
-- Solo juegos de **64 bits**: la capa es de 64 bits y un juego de 32 bits no puede cargarla (sigue funcionando, pero sin la capa). Pasa lo mismo con los juegos de Windows de 32 bits en Proton.
+- Juegos de **64 y 32 bits** desde la v1.10 (antes, solo 64: un juego de 32 bits no podía cargar la capa).
 - En juegos nativos, `FLATLINE_DEBUG=1` escribe en la salida de error del juego, que Steam no guarda en un archivo fácil de encontrar. Para comprobar la capa, usa la Lectura en vivo.
 - Probado solo en simulación; aún no en la Deck con un juego nativo.
 
@@ -218,10 +225,11 @@ Necesita Node 18+ y pnpm.
 Necesita [Zig](https://ziglang.org), que compila para Linux también desde Windows, y las cabeceras [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) descomprimidas en `layer/third_party/extract/Vulkan-Headers-main/`.
 
 ```bash
-./layer/build.sh /ruta/a/zig  # -> bin/libflatline_layer.so (Linux x86_64, glibc >= 2.17)
+./layer/build.sh /ruta/a/zig  # -> bin/libflatline_layer.so (x86_64) y bin/libflatline_layer32.so (x86), glibc >= 2.17
+python -I layer/elfcheck.py bin/libflatline_layer.so bin/libflatline_layer32.so
 ```
 
-La librería solo depende de la glibc del sistema y solo exporta `vkNegotiateLoaderLayerInterfaceVersion`.
+Las librerías solo dependen de la glibc del sistema y solo exportan `vkNegotiateLoaderLayerInterfaceVersion`. `layer/elfcheck.py` lo comprueba en las dos (arquitectura, símbolos exportados, glibc 2.17 como máximo y que no necesitan otras librerías) y falla si algo no cuadra.
 
 ### Pruebas de la capa
 
@@ -239,6 +247,8 @@ zig c++ -std=c++17 -I layer/third_party/extract/Vulkan-Headers-main/include laye
 zig c++ -std=c++17 -O1 -I layer/third_party/extract/Vulkan-Headers-main/include layer/test_thread.cpp -o test_thread -lwinmm && ./test_thread
 ```
 
+Las dos simulaciones se pueden compilar también como programa de 32 bits (con `zig c++ -target x86-windows-gnu ...`, que es como se probó la v1.10 en Windows) para probar la lógica de la capa con punteros de 32 bits, como en un juego de 32 bits.
+
 ### Pruebas del plugin
 
 `tests/test_backend.py` prueba `main.py` con un módulo `decky` falso: frecuencias y metas, el archivo del comando, la gráfica (con la meta a 5 decimales y la vuelta a la configuración de Steam) y la instalación de la capa.
@@ -253,7 +263,7 @@ python -I tests/test_backend.py
 - Metas probadas: **30, 45 y 90 FPS con la pantalla a 90 Hz**. Pendiente probar otras frecuencias de pantalla.
 - La **v1.3.1** (cuenta desde el refresco real) pasa las pruebas simuladas, pero aún falta confirmarla en la Deck.
 - No probado en la Deck LCD ni con juegos nativos de Linux (Vulkan ni OpenGL con Zink).
-- Solo juegos de 64 bits (la capa no carga en procesos de 32 bits).
+- La versión de **32 bits** de la capa (v1.10) pasa las simulaciones compiladas como programa de 32 bits, pero aún no se ha probado en la Deck con un juego de 32 bits.
 - El **hilo de presentación con la regla de la línea App** (v1.7) pasa las pruebas simuladas en tiempo real, pero aún no se ha probado en la Deck. Si un juego se cierra o se cuelga con él, desactívalo en el plugin.
 
 ## Licencia
