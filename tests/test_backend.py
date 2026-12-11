@@ -125,6 +125,48 @@ async def run():
     check("dynamic_frame_timing" in txt and "frame_timing_detailed" in txt, txt)
     check(txt.index("custom_text=Ahora") < txt.index("exec="), txt)  # la lectura va tras su etiqueta
 
+    # Flatpak: con un comando flatpak simulado
+    calls = []
+    zelda = "io.github.zelda64recomp.zelda64recomp"
+
+    def fake_flatpak(args):
+        calls.append(args)
+        if args[0] == "list":
+            return f"{zelda}\tZelda 64: Recompiled\norg.mozilla.firefox\tFirefox\n"
+        return ""
+    main.run_flatpak = fake_flatpak
+    r = await p.get_flatpak_apps()
+    check(r["ok"] and [a["id"] for a in r["apps"]] == ["org.mozilla.firefox", zelda], r)
+    check(not any(a["prepared"] for a in r["apps"]), r)
+    env = ["FLATLINE_LAYER=1", "FLATLINE_INTERVAL=3", "FLATLINE_HZ=90", "FLATLINE_THREAD=1", "FLATLINE_LIVE=1"]
+    calls.clear()
+    r = await p.flatpak_apply(zelda, env)
+    lib, manifest = main.flatpak_paths(zelda)
+    check(lib == os.path.join(TMP, ".var", "app", zelda, "data", "flatlineondeck", "libflatline_layer.so"), lib)
+    check(open(lib, "rb").read() == open(main.LAYER_BUNDLED, "rb").read(), lib)
+    man = json.load(open(manifest))["layer"]
+    check(man["library_path"] == lib and man["enable_environment"] == {"FLATLINE_LAYER": "1"}, man)
+    unset, setcall = calls[0], calls[1]
+    check(unset[:2] == ["override", "--user"] and unset[-1] == zelda, unset)
+    check({a for a in unset if a.startswith("--unset-env=")} ==
+          {f"--unset-env={k}" for k in main.FLATPAK_ENV_KEYS}, unset)
+    check(setcall == ["override", "--user", "--filesystem=~/.cache/flatlineondeck:create",
+                      *[f"--env={e}" for e in env], zelda], setcall)
+    app = [a for a in r["apps"] if a["id"] == zelda][0]
+    check(app["prepared"] and app["up_to_date"], app)
+    for bad_id, bad_env in ((zelda + "; rm -rf ~", env), ("--system", env),
+                            (zelda, ["LD_PRELOAD=/tmp/x.so"]), (zelda, ["FLATLINE_HZ=90 --filesystem=host"])):
+        try:
+            await p.flatpak_apply(bad_id, bad_env)
+            check(False, f"acepto {bad_id!r} {bad_env!r}")
+        except ValueError:
+            pass
+    calls.clear()
+    r = await p.flatpak_remove(zelda)
+    check(not os.path.exists(lib) and not os.path.exists(manifest), "quedan archivos")
+    check(calls[0][:3] == ["override", "--user", "--nofilesystem=~/.cache/flatlineondeck"] and calls[0][-1] == zelda, calls)
+    check(not [a for a in r["apps"] if a["id"] == zelda][0]["prepared"], r)
+
     # Capa: instalar / desinstalar en la carpeta del usuario, en 64 y 32 bits
     check([a["arch"] for a in main.LAYER_ARCHES] == ["64", "32"], main.LAYER_ARCHES)
     for a in main.LAYER_ARCHES:

@@ -327,6 +327,121 @@ def uninstall_layer():
     decky.logger.info("Capa desinstalada")
 
 
+# ------------------------------------------------------------- Flatpak
+#
+# Un juego Flatpak (p. ej. Zelda 64: Recompiled desde Discover) vive aislado: no ve la capa de
+# ~/.local/share ni puede escribir en ~/.cache. Para esa app, el plugin:
+#   1. copia la capa de 64 bits a ~/.var/app/<id>/data/flatlineondeck/ y su manifiesto a
+#      ~/.var/app/<id>/data/vulkan/implicit_layer.d/ (dentro, XDG_DATA_HOME apunta ahi y el
+#      cargador de Vulkan busca capas en esa carpeta);
+#   2. le da acceso a ~/.cache/flatlineondeck (lectura en vivo) con flatpak override;
+#   3. guarda las variables de la capa en la app (flatpak override --env), asi no hace falta
+#      tocar las opciones de lanzamiento del acceso directo.
+
+FLATPAK_ID_RE = re.compile(r"^(?=.{3,200}$)[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+$")  # p. ej. org.foo.Bar; nunca "-..."
+FLATPAK_ENV_KEYS = ("FLATLINE_LAYER", "FLATLINE_INTERVAL", "FLATLINE_HZ", "FLATLINE_THREAD",
+                    "FLATLINE_QUEUE", "FLATLINE_LIVE", "FLATLINE_DEBUG", "MESA_LOADER_DRIVER_OVERRIDE")
+FLATPAK_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_.]{1,20}$")
+FLATPAK_LIVE_FS = "~/.cache/flatlineondeck"
+
+
+def run_flatpak(args):
+    """flatpak como el usuario de la Deck (sus overrides van en ~/.local/share/flatpak)."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": DECKY_USER_HOME, "LANG": "C"}
+    try:
+        p = subprocess.run(["flatpak", *args], env=env, capture_output=True, text=True,
+                           timeout=20, user=DECKY_USER)
+    except FileNotFoundError:
+        raise RuntimeError("flatpak no esta instalado")
+    if p.returncode != 0:
+        raise RuntimeError(f"flatpak {' '.join(args[:2])}: {p.stderr.strip()[:300]}")
+    return p.stdout
+
+
+def flatpak_paths(app_id):
+    base = os.path.join(DECKY_USER_HOME, ".var", "app", app_id, "data")
+    lib = os.path.join(base, "flatlineondeck", "libflatline_layer.so")
+    manifest = os.path.join(base, "vulkan", "implicit_layer.d", "flatlineondeck.json")
+    return lib, manifest
+
+
+def flatpak_apps():
+    """Apps Flatpak instaladas (del usuario o del sistema) y si ya tienen la capa."""
+    out = run_flatpak(["list", "--app", "--columns=application,name"])
+    apps, seen = [], set()
+    bundled = file_sha256(LAYER_BUNDLED)
+    for line in out.splitlines():
+        parts = line.split("\t")
+        app_id = parts[0].strip()
+        if not FLATPAK_ID_RE.match(app_id) or app_id in seen:
+            continue
+        seen.add(app_id)
+        lib, manifest = flatpak_paths(app_id)
+        have = file_sha256(lib)
+        apps.append({
+            "id": app_id,
+            "name": (parts[1].strip() if len(parts) > 1 else "") or app_id,
+            "prepared": have is not None and os.path.exists(manifest),
+            "up_to_date": have is not None and have == bundled,
+        })
+    apps.sort(key=lambda a: a["name"].lower())
+    return apps
+
+
+def check_flatpak_id(app_id):
+    if not isinstance(app_id, str) or not FLATPAK_ID_RE.match(app_id):
+        raise ValueError(f"id de Flatpak no valido: {app_id!r}")
+
+
+def flatpak_apply(app_id, env):
+    """Prepara la app: capa en su carpeta, acceso a la lectura en vivo y variables de la capa."""
+    check_flatpak_id(app_id)
+    if not os.path.exists(LAYER_BUNDLED):
+        raise FileNotFoundError("Este plugin no trae bin/libflatline_layer.so")
+    pairs = []
+    for item in env or []:
+        key, _, value = str(item).partition("=")
+        if key not in FLATPAK_ENV_KEYS or not FLATPAK_ENV_VALUE_RE.match(value):
+            raise ValueError(f"variable no permitida: {item!r}")
+        pairs.append(f"{key}={value}")
+    lib, manifest = flatpak_paths(app_id)
+    ensure_user_dir(os.path.dirname(lib))
+    ensure_user_dir(os.path.dirname(manifest))
+    tmp = lib + ".tmp"
+    shutil.copyfile(LAYER_BUNDLED, tmp)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, lib)
+    data = layer_manifest()
+    data["layer"]["library_path"] = lib  # ~/.var/app/<id> se ve igual dentro de la app
+    with open(manifest, "w") as f:
+        json.dump(data, f, indent=2)
+    ids = _user_ids()
+    if ids:
+        for path in (lib, manifest):
+            try:
+                os.chown(path, *ids)
+            except OSError:
+                pass
+    # Primero quitar las variables de antes (p. ej. FLATLINE_THREAD al pasar a modo cola).
+    run_flatpak(["override", "--user", *[f"--unset-env={k}" for k in FLATPAK_ENV_KEYS], app_id])
+    run_flatpak(["override", "--user", f"--filesystem={FLATPAK_LIVE_FS}:create",
+                 *[f"--env={p}" for p in pairs], app_id])
+    decky.logger.info(f"Capa preparada para el Flatpak {app_id}: {pairs}")
+
+
+def flatpak_remove(app_id):
+    check_flatpak_id(app_id)
+    lib, manifest = flatpak_paths(app_id)
+    for path in (manifest, lib):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    run_flatpak(["override", "--user", f"--nofilesystem={FLATPAK_LIVE_FS}",
+                 *[f"--unset-env={k}" for k in FLATPAK_ENV_KEYS], app_id])
+    decky.logger.info(f"Capa quitada del Flatpak {app_id}")
+
+
 def write_user_file(path, text):
     """Escribe un archivo en el home del usuario y se lo da a el (Decky corre como root)."""
     try:
@@ -676,6 +791,23 @@ class Plugin:
         self._ensure_init()
         await asyncio.to_thread(uninstall_layer)
         return await asyncio.to_thread(self._state)
+
+    async def get_flatpak_apps(self):
+        self._ensure_init()
+        try:
+            return {"ok": True, "apps": await asyncio.to_thread(flatpak_apps)}
+        except Exception as e:
+            return {"ok": False, "error": str(e), "apps": []}
+
+    async def flatpak_apply(self, app_id, env):
+        self._ensure_init()
+        await asyncio.to_thread(flatpak_apply, app_id, env)
+        return await self.get_flatpak_apps()
+
+    async def flatpak_remove(self, app_id):
+        self._ensure_init()
+        await asyncio.to_thread(flatpak_remove, app_id)
+        return await self.get_flatpak_apps()
 
     async def set_overlay(self, overlay):
         self._ensure_init()

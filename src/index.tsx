@@ -14,7 +14,7 @@ import { useEffect, useState } from "react";
 import { FaWaveSquare } from "react-icons/fa";
 import {
   METHOD_HELP, METHOD_OPTIONS, MOD_DLLS, LaunchConfig, Method, buildLaunchCommand, copyText, parseDlls,
-  PLATFORM_OPTIONS, Platform,
+  PLATFORM_OPTIONS, Platform, nativeEnv,
   fpsOptions,
 } from "./launchCommand";
 
@@ -47,6 +47,11 @@ const getState = callable<[], State>("get_state");
 const saveConfig = callable<[LaunchConfig, string, string | null], { path: string; state: State }>("save_config");
 const setOverlay = callable<[Overlay], State>("set_overlay");
 const getLive = callable<[], Live>("get_live");
+interface FlatpakApp { id: string; name: string; prepared: boolean; up_to_date: boolean }
+interface FlatpakList { ok: boolean; error?: string; apps: FlatpakApp[] }
+const getFlatpakApps = callable<[], FlatpakList>("get_flatpak_apps");
+const flatpakApply = callable<[string, string[]], FlatpakList>("flatpak_apply");
+const flatpakRemove = callable<[string], FlatpakList>("flatpak_remove");
 // ns -> "33.33333" (ms con 5 decimales)
 const ms5 = (ns?: number) => ((ns ?? 0) / 1e6).toFixed(5);
 const installLayer = callable<[], State>("install_layer");
@@ -96,6 +101,9 @@ function Content() {
   const [customText, setCustomText] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [live, setLive] = useState<Live>({ active: false });
+  const [flatpak, setFlatpak] = useState<FlatpakList | null>(null);
+  const [flatpakId, setFlatpakId] = useState<string>("");
+  const [flatpakBusy, setFlatpakBusy] = useState(false);
   // Lectura en vivo: se pide cada segundo mientras el panel esta abierto.
   useEffect(() => {
     const poll = () => getLive().then(setLive).catch(() => setLive({ active: false }));
@@ -156,6 +164,30 @@ function Content() {
     saveConfig(next, buildLaunchCommand(next), currentGameName())
       .then((r) => setState(r.state))
       .catch(() => {});
+  };
+
+  const loadFlatpak = async () => {
+    setFlatpakBusy(true);
+    try {
+      setFlatpak(await getFlatpakApps());
+    } catch (e) {
+      setFlatpak({ ok: false, error: String(e), apps: [] });
+    } finally {
+      setFlatpakBusy(false);
+    }
+  };
+
+  const flatpakAction = async (id: string, apply: boolean) => {
+    setFlatpakBusy(true);
+    try {
+      setFlatpak(apply ? await flatpakApply(id, nativeEnv(config)) : await flatpakRemove(id));
+      toast(apply ? "Listo. Abre el juego desde Steam; la Lectura en vivo dirá si la capa funciona."
+                  : "Capa quitada de la app.");
+    } catch (e) {
+      toast(`Error con Flatpak: ${e}`);
+    } finally {
+      setFlatpakBusy(false);
+    }
   };
 
   const layerAction = async () => {
@@ -355,6 +387,70 @@ function Content() {
       </PanelSection>
 
       {native ? (
+      <>
+      <PanelSection title="Juego Flatpak">
+        <PanelSectionRow>
+          <Field
+            label="Para juegos instalados como Flatpak"
+            description="Por ejemplo desde Discover (Zelda 64: Recompiled...). El plugin copia la capa dentro de la app, le da acceso a la lectura en vivo y guarda en ella las variables de la capa: no hace falta tocar sus opciones de lanzamiento. Si cambias la meta u otro ajuste, vuelve a pulsar Aplicar."
+          />
+        </PanelSectionRow>
+        {!flatpak ? (
+          <PanelSectionRow>
+            <ButtonItem layout="below" disabled={flatpakBusy} onClick={loadFlatpak}>Buscar apps Flatpak</ButtonItem>
+          </PanelSectionRow>
+        ) : !flatpak.ok ? (
+          <PanelSectionRow>
+            <Field label="⚠ No pude leer las apps Flatpak" description={flatpak.error} />
+          </PanelSectionRow>
+        ) : flatpak.apps.length === 0 ? (
+          <PanelSectionRow>
+            <Field label="No hay apps Flatpak instaladas" />
+          </PanelSectionRow>
+        ) : (
+          <>
+            <PanelSectionRow>
+              <DropdownItem
+                label="App"
+                rgOptions={flatpak.apps.map((a) => ({
+                  data: a.id,
+                  label: `${a.name}${a.prepared ? (a.up_to_date ? " ✓" : " (actualizar)") : ""}`,
+                }))}
+                selectedOption={flatpakId || flatpak.apps[0].id}
+                onChange={(o) => setFlatpakId(o.data as string)}
+              />
+            </PanelSectionRow>
+            {(() => {
+              const app = flatpak.apps.find((a) => a.id === (flatpakId || flatpak.apps[0].id))!;
+              return (
+                <>
+                  <PanelSectionRow>
+                    <Field
+                      label={app.id}
+                      description={app.prepared
+                        ? `Preparada${app.up_to_date ? "" : ", pero con una capa vieja: pulsa Aplicar"}. Variables: ${nativeEnv(config).join(" ")}`
+                        : `Sin preparar. Al aplicar se guardan: ${nativeEnv(config).join(" ")}`}
+                    />
+                  </PanelSectionRow>
+                  <PanelSectionRow>
+                    <ButtonItem layout="below" disabled={flatpakBusy} onClick={() => flatpakAction(app.id, true)}>
+                      {app.prepared ? "Aplicar de nuevo (meta y ajustes actuales)" : "Aplicar a esta app"}
+                    </ButtonItem>
+                  </PanelSectionRow>
+                  {app.prepared && (
+                    <PanelSectionRow>
+                      <ButtonItem layout="below" disabled={flatpakBusy} onClick={() => flatpakAction(app.id, false)}>
+                        Quitar de esta app
+                      </ButtonItem>
+                    </PanelSectionRow>
+                  )}
+                </>
+              );
+            })()}
+          </>
+        )}
+      </PanelSection>
+
       <PanelSection title="Diagnóstico">
         <PanelSectionRow>
           <ToggleField
@@ -365,6 +461,7 @@ function Content() {
           />
         </PanelSectionRow>
       </PanelSection>
+      </>
       ) : (
       <PanelSection title="Mods">
         <PanelSectionRow>

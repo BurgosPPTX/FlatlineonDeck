@@ -111,18 +111,21 @@ export function buildLaunchCommand(cfg: LaunchConfig): string {
 // Juego nativo de Linux: solo la capa. Si el juego usa OpenGL, Zink (Mesa) lo traduce a
 // Vulkan y presenta con una swapchain de Vulkan, que es lo que la capa sabe ritmar.
 function buildNativeCommand(cfg: LaunchConfig, n: number, hz: number): string {
+  return [...nativeEnv(cfg, n, hz), "%command%"].join(" ");
+}
+
+// Variables de la capa para un juego nativo ("CLAVE=valor"). Las usa el comando y, en los
+// juegos Flatpak, el plugin las guarda en la app con flatpak override --env.
+export function nativeEnv(cfg: LaunchConfig, n = Math.max(1, Math.round(cfg.interval)), hz = cfg.hz): string[] {
   const thread = !!cfg.thread;
   const queue = cfg.queue && !thread;
-  const parts = [
-    `FLATLINE_LAYER=1 FLATLINE_INTERVAL=${n} FLATLINE_HZ=${hz}` +
-      (queue ? " FLATLINE_QUEUE=1" : "") +
-      (thread ? " FLATLINE_THREAD=1" : "") +
-      (cfg.live ? " FLATLINE_LIVE=1" : ""),
-  ];
-  if (cfg.opengl) parts.push("MESA_LOADER_DRIVER_OVERRIDE=zink");
-  if (cfg.proton_log) parts.push("FLATLINE_DEBUG=1");  // modo diagnostico (aqui no hay PROTON_LOG)
-  parts.push("%command%");
-  return parts.join(" ");
+  const env = ["FLATLINE_LAYER=1", `FLATLINE_INTERVAL=${n}`, `FLATLINE_HZ=${hz}`];
+  if (queue) env.push("FLATLINE_QUEUE=1");
+  if (thread) env.push("FLATLINE_THREAD=1");
+  if (cfg.live) env.push("FLATLINE_LIVE=1");
+  if (cfg.opengl) env.push("MESA_LOADER_DRIVER_OVERRIDE=zink");
+  if (cfg.proton_log) env.push("FLATLINE_DEBUG=1");  // modo diagnostico (aqui no hay PROTON_LOG)
+  return env;
 }
 
 /** "d3dcompiler_47.dll, foo" -> ["d3dcompiler_47", "foo"]: nombres validos, sin .dll ni repetidos. */

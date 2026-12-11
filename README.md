@@ -189,6 +189,17 @@ FLATLINE_LAYER=1 FLATLINE_INTERVAL=3 FLATLINE_HZ=90 FLATLINE_THREAD=1 FLATLINE_L
 
 **Cómo saber si funciona.** Juega un momento y abre el panel: si la **Lectura en vivo** muestra números, la capa está marcando el ritmo en ese juego. Si no aparece nada con un juego nativo, lo más probable es que use OpenGL: activa la opción de Zink, vuelve a copiar el comando y prueba otra vez.
 
+**Juegos Flatpak** (por ejemplo Zelda 64: Recompiled instalado desde Discover). Un Flatpak vive aislado: no ve la capa de `~/.local/share` ni puede escribir la lectura en vivo en `~/.cache`. En el plugin, con *Tipo de juego → Linux nativo*, la sección **Juego Flatpak** lo resuelve:
+
+1. **Buscar apps Flatpak**, elige el juego y pulsa **Aplicar a esta app**. El plugin:
+   - copia la capa a `~/.var/app/<id>/data/flatlineondeck/` y su manifiesto a `~/.var/app/<id>/data/vulkan/implicit_layer.d/` (dentro de la app, ahí es donde busca capas su cargador de Vulkan);
+   - le da acceso a `~/.cache/flatlineondeck` (`flatpak override --user --filesystem=~/.cache/flatlineondeck:create`);
+   - guarda en la app las variables de la capa (`flatpak override --user --env=FLATLINE_LAYER=1 ...`).
+2. **No hace falta tocar las opciones de lanzamiento** del acceso directo: abre el juego desde Steam en modo juego y mira la Lectura en vivo.
+3. Si cambias la meta u otro ajuste, pulsa **Aplicar de nuevo**. **Quitar de esta app** borra la capa de la app y deshace los dos `override`.
+
+Mientras esté aplicada, la capa se activa siempre que abras esa app, también desde el escritorio (ahí, sin gamescope, va en modo temporizador).
+
 **Límites.**
 - Juegos de **64 y 32 bits** desde la v1.10 (antes, solo 64: un juego de 32 bits no podía cargar la capa).
 - En juegos nativos, `FLATLINE_DEBUG=1` escribe en la salida de error del juego, que Steam no guarda en un archivo fácil de encontrar. Para comprobar la capa, usa la Lectura en vivo.
@@ -262,7 +273,7 @@ python -I tests/test_backend.py
 - Probado en una **Steam Deck OLED con SteamOS 3.9**, sobre todo con Uncharted 4 (Uncharted: Colección Legado de los Ladrones, DirectX 12).
 - Metas probadas: **30, 45 y 90 FPS con la pantalla a 90 Hz**. Pendiente probar otras frecuencias de pantalla.
 - La **v1.3.1** (cuenta desde el refresco real) pasa las pruebas simuladas, pero aún falta confirmarla en la Deck.
-- No probado en la Deck LCD ni con juegos nativos de Linux (Vulkan ni OpenGL con Zink).
+- No probado en la Deck LCD ni con juegos nativos de Linux (Vulkan, OpenGL con Zink ni Flatpak).
 - La versión de **32 bits** de la capa (v1.10) pasa las simulaciones compiladas como programa de 32 bits, pero aún no se ha probado en la Deck con un juego de 32 bits.
 - El **hilo de presentación con la regla de la línea App** (v1.7) pasa las pruebas simuladas en tiempo real, pero aún no se ha probado en la Deck. Si un juego se cierra o se cuelga con él, desactívalo en el plugin.
 
